@@ -19,6 +19,7 @@
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2_netplay_mode.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +53,11 @@ namespace
         uint32_t rate = 48000u;
         float gain = 1.0f;
         bool playing = false;
+        // LOCAL PATCH (netplay S1): in netplay mode the game sees this queue instead of `count`. It is emptied by
+        // exactly rate/59.94 frames per vblank (ps2xCriRnaVblank), never by the sound card, so every PC's game sees
+        // the same ADX clock. The speakers still play `ring` through `read/count` at their own pace.
+        uint32_t vcount = 0u;
+        uint64_t vacc = 0u;
         std::chrono::steady_clock::time_point lastConsumed = std::chrono::steady_clock::now();
     };
 
@@ -156,9 +162,17 @@ namespace
         if (rd8s(rdram, rna + 0x48u) == 1)
         {
             // The same number of samples from every channel, as much as both have and the queue can take.
-            uint32_t frames = kCapacity - s.count;
+            const bool det = ps2x::deterministic();
+            uint32_t frames = kCapacity - (det ? s.vcount : s.count);
             for (int ch = 0; ch < nch; ++ch)
                 frames = std::min(frames, rd32(rdram, src[ch] + 0x0Cu) / 2u);
+            if (frames > 0u && det && s.count + frames > kCapacity)
+            {
+                // the speakers are behind the game: drop their oldest samples (only what is heard changes)
+                const uint32_t drop = s.count + frames - kCapacity;
+                s.read = (s.read + drop) % kCapacity;
+                s.count -= drop;
+            }
             if (frames > 0u)
             {
                 for (int ch = 0; ch < nch; ++ch)
@@ -191,6 +205,7 @@ namespace
                     wr32(rdram, sj + 0x10u, rd32(rdram, sj + 0x10u) + frames * 2u);
                 }
                 s.count += frames;
+                s.vcount += frames;
             }
             if (inRam(rna + 0x4Bu, 1u))
                 rdram[(rna + 0x4Bu) & 0x1FFFFFFFu] = 0; // the discard request is done (the original clears it on start)
@@ -204,6 +219,8 @@ namespace
         const auto it = g_streams.find(rna);
         if (it == g_streams.end())
             return 0u;
+        if (ps2x::deterministic())
+            return it->second.vcount;
         drainIfIdle(it->second);
         return it->second.count;
     }
@@ -228,6 +245,8 @@ namespace
         {
             it->second.read = it->second.count = 0u;
             it->second.phase = 0.0;
+            it->second.vcount = 0u;
+            it->second.vacc = 0u;
         }
     }
 
@@ -248,6 +267,26 @@ namespace
             g_origClearBuf(rdram, ctx, runtime);
         else
             returnTo(ctx);
+    }
+}
+
+// LOCAL PATCH (netplay S1): once per vblank in netplay mode (EeScheduler, at the vblank's cycle deadline): every
+// playing stream's game-visible queue loses rate * 1001 / 60000 frames (NTSC 59.94 Hz), in whole frames with the
+// remainder carried.
+void ps2xCriRnaVblank()
+{
+    if (!g_active.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto &entry : g_streams)
+    {
+        Stream &s = entry.second;
+        if (!s.playing)
+            continue;
+        s.vacc += static_cast<uint64_t>(s.rate) * 1001u;
+        const uint32_t n = static_cast<uint32_t>(s.vacc / 60000u);
+        s.vacc %= 60000u;
+        s.vcount -= std::min(n, s.vcount);
     }
 }
 

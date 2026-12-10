@@ -16,6 +16,7 @@
 #include "runtime/gs/rrv_pcsx2_gs_bridge.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_netplay_mode.h"
 
 #include <algorithm>
 #include <atomic>
@@ -40,10 +41,18 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+// LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
+static bool ps2xEnvOn_PS2X_SPLIT_KICKLOG() { static const bool on = std::getenv("PS2X_SPLIT_KICKLOG") != nullptr; return on; }
 #endif
 
 bool ps2xResultsScreenActive(); // ps2_estimate_trace.cpp (LOCAL PATCH: results screen depth fix)
 
+bool ps2xSplitHorizontal(); // ps2_coop.cpp: split top / bottom
+bool ps2xSplitZoom();       // ps2_coop.cpp: side by side with narrow views (each picture squeezed 2:1)
+bool ps2xNetOnlineView();
+int ps2xLockstepLocalPort(); // net/ps2_lockstep.cpp: 0 host, 1 guest, -1 not in lockstep   // net/ps2_netplay_game.cpp: hosting online - each window shows one player's whole picture
+// net/ps2_netplay_video.cpp: player 2's picture to the guest's encoder (the vector is swapped with the encoder's)
+void ps2xNetVideoSwapPicture(std::vector<uint8_t> &, uint32_t, uint32_t, uint32_t);
 namespace ps2x::pcsx2gs
 {
     // LOCAL PATCH (stage-clear results screen: the rank letter and the NEXT / RETRY / QUIT words were missing). That
@@ -118,6 +127,7 @@ namespace ps2x::pcsx2gs
             std::vector<uint8_t> data;
             uint64_t regs[RRV_PCSX2_GS_BRIDGE_PRIV_REG_COUNT] = {};
             uint64_t index = 0;
+            uint8_t split = 0; // LOCAL PATCH (split screen): 1 = picture of pass A (kept), 2 = pass B (joined, shown)
         };
 
         struct State
@@ -169,6 +179,17 @@ namespace ps2x::pcsx2gs
 
             std::mutex frameMutex;
             std::vector<uint8_t> back; // worker's copy of the newest snapshot before it is published
+            // LOCAL PATCH (split screen, ps2_coop.cpp): the picture of pass A, waiting for pass B's; vsyncs since the last
+            // split picture (the ordinary vsync pictures are not shown while split pictures arrive).
+            std::vector<uint8_t> splitA; // player 1's latest picture (left / top)
+            // LOCAL PATCH (co-op, user: "transitions must be smooth between cutscenes, co-op and TATE"): the layout
+            // changing (one view <-> split) fades the new one up from 40% over kLayoutFade frames instead of a hard cut.
+            bool lastSplitOut = false;
+            int layoutFadeLeft = 0;
+            uint32_t splitAWidth = 0, splitAHeight = 0, splitAStride = 0;
+            std::vector<uint8_t> splitB; // player 2's latest picture (right / bottom)
+            uint32_t splitBWidth = 0, splitBHeight = 0, splitBStride = 0;
+            uint32_t sinceSplit = 1000u;
             // LOCAL PATCH: finished pictures wait in a short queue (PS2X_PCSX2_FRAME_QUEUE, default 3; 1 = the old single
             // slot) instead of one slot the next picture overwrote: when two finished within one pass of the window loop,
             // the first was never shown (the game made 60 frames a second, the window showed ~55). `readySpare` recycles
@@ -204,6 +225,8 @@ namespace ps2x::pcsx2gs
 
         // -1 until the first packet starts the backend, then 1 (running) or 0 (failed).
         std::atomic<int> g_started{-1};
+
+        std::atomic<uint64_t> g_imageBytesByPath[4] = {}; // (diagnostic) IMAGE (texture upload) bytes per GIF path
 
         bool logging()
         {
@@ -754,6 +777,11 @@ namespace ps2x::pcsx2gs
                 return;
             }
             ++s.vsyncs;
+            // LOCAL PATCH (split screen): while split pictures arrive, the ordinary vsync picture is not taken.
+            if (job.split != 0u)
+                s.sinceSplit = 0u;
+            else if (s.sinceSplit < 1000u && ++s.sinceSplit <= 4u)
+                return;
             RrvPcsx2GsBridgeFrame frame{};
             frame.struct_size = sizeof(frame);
             error[0] = '\0';
@@ -809,6 +837,9 @@ namespace ps2x::pcsx2gs
                     std::fprintf(stderr, "[pcsx2gs] bytes: path1 %llu path2 %llu path3 %llu; packets >=4KB: %llu\n",
                                  static_cast<unsigned long long>(s.bytesByPath[1]), static_cast<unsigned long long>(s.bytesByPath[2]),
                                  static_cast<unsigned long long>(s.bytesByPath[3]), static_cast<unsigned long long>(s.bigPackets));
+                    std::fprintf(stderr, "[pcsx2gs] texture uploads (IMAGE bytes): path1 (VU1) %llu path2 %llu path3 %llu\n",
+                                 static_cast<unsigned long long>(g_imageBytesByPath[1].load()), static_cast<unsigned long long>(g_imageBytesByPath[2].load()),
+                                 static_cast<unsigned long long>(g_imageBytesByPath[3].load()));
                     // Cumulative time inside the bridge: submit (all packets), vsync (the field's draw and merge), snapshot
                     // (the picture copied back to the CPU). Per-frame values are the totals over the vsyncs counted.
                     const double frames = static_cast<double>(std::max<uint64_t>(s.vsyncs, 1u));
@@ -850,6 +881,190 @@ namespace ps2x::pcsx2gs
                 }
                 for (size_t i = pixels * 4u; i < bytes; ++i)
                     dst[i] = src[i];
+            }
+            // LOCAL PATCH (split screen): keep pass A's picture; join pass B's with it (middle half of A on the left, middle
+            // half of B on the right, a thin dark line between).
+            // LOCAL PATCH (split screen): each half's latest picture is kept (1 / 4 = player 1's view, 2 / 5 = player 2's),
+            // and every picture but a two-pass frame's first is shown joined: the middle half of player 1's picture on
+            // the left (or the top), of player 2's on the right (or the bottom), a thin dark line between. In steady mode
+            // (4 / 5) the halves take turns being new.
+            // (2026-11-29, hosting online: net/ps2_netplay_game.cpp ps2xNetOnlineView) one player per window: player 1's
+            // picture is shown as soon as it is drawn (nothing kept, nothing joined); player 2's is handed to the guest's
+            // encoder by swapping buffers (no 10+ MB copies on this thread) and not shown here.
+            if (job.split != 0u && ps2xLockstepLocalPort() >= 0)
+            {
+                // (2026-12-04, netplay lockstep) both views are drawn on both PCs (same game memory); this window shows
+                // only its own player's, whole: player 1's (1 / 4) on the host, player 2's (2 / 5) on the guest
+                const bool p1View = job.split == 1u || job.split == 4u;
+                if (p1View != (ps2xLockstepLocalPort() == 0))
+                    return;
+            }
+            else if (job.split != 0u && ps2xNetOnlineView())
+            {
+                if (job.split == 2u || job.split == 5u)
+                {
+                    ::ps2xNetVideoSwapPicture(s.back, frame.width, frame.height, frame.stride_bytes);
+                    return;
+                }
+            }
+            else if (job.split != 0u)
+            {
+                const bool p1View = job.split == 1u || job.split == 4u;
+                std::vector<uint8_t> &store = p1View ? s.splitA : s.splitB;
+                store.assign(s.back.begin(), s.back.begin() + bytes);
+                (p1View ? s.splitAWidth : s.splitBWidth) = frame.width;
+                (p1View ? s.splitAHeight : s.splitBHeight) = frame.height;
+                (p1View ? s.splitAStride : s.splitBStride) = frame.stride_bytes;
+                if (job.split == 1u)
+                    return; // pass B's picture follows in the same frame
+                const bool both = s.splitAWidth == frame.width && s.splitAHeight == frame.height &&
+                                  s.splitAStride == frame.stride_bytes && s.splitA.size() >= bytes &&
+                                  s.splitBWidth == frame.width && s.splitBHeight == frame.height &&
+                                  s.splitBStride == frame.stride_bytes && s.splitB.size() >= bytes;
+                if (both)
+                {
+                    const uint32_t w = frame.width, h = frame.height, stride = frame.stride_bytes;
+                    const uint32_t dark = 0xFF101010u;
+                    if (ps2xSplitHorizontal())
+                    {
+                        const uint32_t half = h / 2u, quarter = h / 4u;
+                        // LOCAL PATCH (co-op narrow views): each picture is that half's whole (twice as flat) view,
+                        // squeezed 2:1 in height into its half (each pair of rows averaged).
+                        const bool squeezeY = ps2xSplitZoom();
+                        const auto avgRow = [&](uint8_t *out, const uint8_t *r0, const uint8_t *r1) {
+                            const uint32_t *a = reinterpret_cast<const uint32_t *>(r0);
+                            const uint32_t *c = reinterpret_cast<const uint32_t *>(r1);
+                            uint32_t *o = reinterpret_cast<uint32_t *>(out);
+                            for (uint32_t x = 0; x < w; ++x)
+                                o[x] = (a[x] & c[x]) + (((a[x] ^ c[x]) & 0xFEFEFEFEu) >> 1);
+                        };
+                        for (uint32_t y = 0; y < half; ++y)
+                        {
+                            if (squeezeY)
+                            {
+                                const uint32_t y0 = std::min(2u * y, h - 1u), y1 = std::min(2u * y + 1u, h - 1u);
+                                avgRow(s.back.data() + static_cast<size_t>(y) * stride, s.splitA.data() + static_cast<size_t>(y0) * stride,
+                                       s.splitA.data() + static_cast<size_t>(y1) * stride);
+                                avgRow(s.back.data() + static_cast<size_t>(half + y) * stride, s.splitB.data() + static_cast<size_t>(y0) * stride,
+                                       s.splitB.data() + static_cast<size_t>(y1) * stride);
+                            }
+                            else
+                            {
+                                std::memcpy(s.back.data() + static_cast<size_t>(y) * stride, s.splitA.data() + static_cast<size_t>(quarter + y) * stride, stride);
+                                std::memcpy(s.back.data() + static_cast<size_t>(half + y) * stride, s.splitB.data() + static_cast<size_t>(quarter + y) * stride, stride);
+                            }
+                        }
+                        const uint32_t line = std::max<uint32_t>(1u, h / 448u);
+                        for (uint32_t y = half - line; y < half + line && y < h; ++y)
+                            for (uint32_t x = 0; x < w; ++x)
+                                std::memcpy(s.back.data() + static_cast<size_t>(y) * stride + x * 4u, &dark, 4u);
+                    }
+                    else
+                    {
+                        const uint32_t half = w / 2u, quarter = w / 4u;
+                        const uint32_t line = std::max<uint32_t>(1u, w / 640u);
+                        // LOCAL PATCH (co-op narrow views, ps2_coop.cpp ps2xSplitZoom): each picture is that half's
+                        // whole (twice as narrow) view, squeezed 2:1 into the half (each pair of pixels averaged).
+                        const bool squeeze = ps2xSplitZoom();
+                        const auto avg = [](uint32_t a, uint32_t c) { return (a & c) + (((a ^ c) & 0xFEFEFEFEu) >> 1); };
+                        for (uint32_t y = 0; y < h; ++y)
+                        {
+                            uint8_t *row = s.back.data() + static_cast<size_t>(y) * stride;
+                            if (squeeze)
+                            {
+                                const uint32_t *a = reinterpret_cast<const uint32_t *>(s.splitA.data() + static_cast<size_t>(y) * stride);
+                                const uint32_t *c = reinterpret_cast<const uint32_t *>(s.splitB.data() + static_cast<size_t>(y) * stride);
+                                uint32_t *o = reinterpret_cast<uint32_t *>(row);
+                                // (no bounds checks in the loops, so they vectorise: w / 2 pairs fit in every row)
+                                const uint32_t pairs = w / 2u, right = w - half;
+                                for (uint32_t x = 0; x < half; ++x)
+                                    o[x] = avg(a[2u * x], a[2u * x + 1u]);
+                                uint32_t *o2 = o + half;
+                                const uint32_t n2 = right < pairs ? right : pairs;
+                                for (uint32_t x = 0; x < n2; ++x)
+                                    o2[x] = avg(c[2u * x], c[2u * x + 1u]);
+                                for (uint32_t x = n2; x < right; ++x) // (an odd width's last pixel)
+                                    o2[x] = c[w - 1u];
+                            }
+                            else
+                            {
+                                std::memcpy(row, s.splitA.data() + static_cast<size_t>(y) * stride + quarter * 4u, half * 4u);
+                                std::memcpy(row + half * 4u, s.splitB.data() + static_cast<size_t>(y) * stride + quarter * 4u, (w - half) * 4u);
+                            }
+                            for (uint32_t x = half - line; x < half + line && x < w; ++x)
+                                std::memcpy(row + x * 4u, &dark, 4u);
+                        }
+                    }
+                }
+            }
+            // (co-op) soft change of layout: the frames right after one view <-> split fade up from 40% brightness
+            {
+                constexpr int kLayoutFade = 15; // a quarter of a second
+                const bool splitOut = job.split != 0u;
+                if (splitOut != s.lastSplitOut)
+                {
+                    s.lastSplitOut = splitOut;
+                    s.layoutFadeLeft = kLayoutFade;
+                }
+                if (s.layoutFadeLeft > 0)
+                {
+                    const uint32_t k = 256u - static_cast<uint32_t>(154 * s.layoutFadeLeft / kLayoutFade); // 102..243 of 256
+                    --s.layoutFadeLeft;
+                    const size_t pixels = std::min(bytes, s.back.size()) / 4u;
+                    uint32_t *px = reinterpret_cast<uint32_t *>(s.back.data());
+                    for (size_t i = 0; i < pixels; ++i)
+                    {
+                        const uint32_t c = px[i];
+                        const uint32_t rb = (((c & 0x00FF00FFu) * k) >> 8) & 0x00FF00FFu;
+                        const uint32_t g = (((c & 0x0000FF00u) * k) >> 8) & 0x0000FF00u;
+                        px[i] = (c & 0xFF000000u) | rb | g;
+                    }
+                }
+            }
+            // (test) PS2X_PICTURE_DUMP=<folder>: every PS2X_PICTURE_EVERY_S seconds (default 10) the picture this window is
+            // about to show is saved as picture_<seconds>.bmp (half size). Works with the monitor off / window covered:
+            // the picture comes from the renderer, not from the screen.
+            {
+                static const char *s_dumpDir = std::getenv("PS2X_PICTURE_DUMP");
+                if (s_dumpDir && frame.width > 0u && frame.height > 0u && s.back.size() >= bytes)
+                {
+                    static const double s_every = [] { const char *e = std::getenv("PS2X_PICTURE_EVERY_S"); const double v = e ? std::atof(e) : 10.0; return v > 0.5 ? v : 10.0; }();
+                    static const auto s_t0 = std::chrono::steady_clock::now();
+                    static double s_next = s_every;
+                    // (netplay: by the game's frame number, so both PCs save the same moment of the game)
+                    const double t = ps2x::deterministic() ? static_cast<double>(ps2x::netTick.load(std::memory_order_relaxed)) / 60.0
+                                                           : std::chrono::duration<double>(std::chrono::steady_clock::now() - s_t0).count();
+                    if (t >= s_next)
+                    {
+                        s_next += s_every * std::max(1.0, std::floor((t - s_next) / s_every) + 1.0);
+                        // (PS2X_PICTURE_FULL=1: full size, for screenshots; 2026-12-09)
+                        static const uint32_t s_step = std::getenv("PS2X_PICTURE_FULL") ? 1u : 2u;
+                        const uint32_t ow = frame.width / s_step, oh = frame.height / s_step, rowBytes = (ow * 3u + 3u) & ~3u;
+                        std::vector<uint8_t> bmp(54u + static_cast<size_t>(rowBytes) * oh, 0u);
+                        const auto put32 = [&](size_t at, uint32_t v) { std::memcpy(bmp.data() + at, &v, 4u); };
+                        bmp[0] = 'B'; bmp[1] = 'M';
+                        put32(2, static_cast<uint32_t>(bmp.size())); put32(10, 54u); put32(14, 40u);
+                        put32(18, ow); put32(22, oh); bmp[26] = 1; bmp[28] = 24; put32(34, static_cast<uint32_t>(bmp.size() - 54u));
+                        for (uint32_t y = 0; y < oh; ++y)
+                        {
+                            const uint8_t *src = s.back.data() + static_cast<size_t>(y * s_step) * frame.stride_bytes;
+                            uint8_t *dst = bmp.data() + 54u + static_cast<size_t>(oh - 1u - y) * rowBytes;
+                            for (uint32_t x = 0; x < ow; ++x)
+                            {
+                                dst[x * 3u] = src[x * 4u * s_step + 2u];
+                                dst[x * 3u + 1u] = src[x * 4u * s_step + 1u];
+                                dst[x * 3u + 2u] = src[x * 4u * s_step];
+                            }
+                        }
+                        char name[64];
+                        std::snprintf(name, sizeof(name), "/picture_%04d.bmp", static_cast<int>(t + 0.5));
+                        if (FILE *f = std::fopen((std::string(s_dumpDir) + name).c_str(), "wb"))
+                        {
+                            std::fwrite(bmp.data(), 1u, bmp.size(), f);
+                            std::fclose(f);
+                        }
+                    }
+                }
             }
             {
                 std::lock_guard<std::mutex> frameLock(s.frameMutex);
@@ -1175,6 +1390,7 @@ namespace ps2x::pcsx2gs
                 else if (flg == 2u)
                 {
                     p.imageLeft = nloop * 16u;
+                    g_imageBytesByPath[pathId & 3u].fetch_add(nloop * 16u, std::memory_order_relaxed);
                     // A 16x16 32-bit upload (TRXREG: width bits 0..11, height bits 32..43; DPSM 0 = PSMCT32).
                     p.collecting = p.imageLeft == 1024u && ((p.bitbltbuf >> 56) & 0x3Fu) == 0u &&
                                    (p.trxreg & 0xFFFu) == 16u && ((p.trxreg >> 32) & 0xFFFu) == 16u;
@@ -1272,7 +1488,19 @@ namespace ps2x::pcsx2gs
         pushLocked(s, q, std::move(job));
     }
 
+    static void vsyncTagged(uint8_t split);
     void vsync()
+    {
+        vsyncTagged(0u);
+    }
+
+    // LOCAL PATCH (split screen, ps2_coop.cpp): a picture of what has been drawn so far, for one half of the screen.
+    void splitCapture(uint8_t tag)
+    {
+        vsyncTagged(tag);
+    }
+
+    static void vsyncTagged(uint8_t split)
     {
         if (!active())
             return;
@@ -1311,7 +1539,23 @@ namespace ps2x::pcsx2gs
         };
         std::memcpy(job.regs, regs, sizeof(regs));
         std::unique_lock<std::mutex> q(s.qMutex);
-        job.index = s.fieldIndex++;
+        if (split && ps2xEnvOn_PS2X_SPLIT_KICKLOG())
+        {
+            // totals over 300 split pictures: GS bytes that arrived before each kind of picture
+            static uint64_t s_last = 0, s_n = 0, s_sum[3] = {};
+            const uint64_t now = g_bytesSubmitted.load(std::memory_order_relaxed);
+            s_sum[split] += now - s_last;
+            s_last = now;
+            if (++s_n % 300u == 0u)
+            {
+                std::fprintf(stderr, "[split-gs] last 300 pictures: avg GS bytes before a pass-A picture %llu, before a pass-B picture %llu\n",
+                             static_cast<unsigned long long>(s_sum[1] / 150u), static_cast<unsigned long long>(s_sum[2] / 150u));
+                s_sum[1] = s_sum[2] = 0;
+            }
+        }
+        job.split = split;
+        job.index = split ? s.fieldIndex : s.fieldIndex++; // a split picture belongs to the coming vsync's field
+        if (!split)
         {
             uint64_t record[RRV_PCSX2_GS_BRIDGE_PRIV_REG_COUNT + 1];
             std::memcpy(record, regs, sizeof(regs));

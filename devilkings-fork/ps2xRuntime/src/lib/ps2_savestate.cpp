@@ -14,6 +14,8 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_savestate.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_netplay_mode.h"
+#include "runtime/ps2_netstate.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -28,6 +30,10 @@
 
 #include "Kernel/Syscalls/Helpers/State.h"
 #include "runtime/gs/rrv_pcsx2_gs_bridge.h"
+
+bool ps2xLockstepActive();                    // net/ps2_lockstep.cpp (netplay)
+void ps2xNetToast(const std::string &text); // net/ps2_netplay_game.cpp
+void ps2xLockstepService(PS2Runtime &runtime);     // net/ps2_lockstep.cpp (netplay resync)
 
 namespace ps2x::pcsx2gs
 {
@@ -64,6 +70,9 @@ namespace
 
     std::filesystem::path slotPath(int slot)
     {
+        // (tests) PS2X_SAVESTATE_DIR=<folder> instead of ../saves/states
+        if (const char *dir = std::getenv("PS2X_SAVESTATE_DIR"); dir && *dir)
+            return std::filesystem::path(dir) / ("slot" + std::to_string(slot) + ".state");
         return std::filesystem::path("..") / "saves" / "states" / ("slot" + std::to_string(slot) + ".state");
     }
 
@@ -101,6 +110,10 @@ struct PS2SaveStateAccess
             }
         }
         if (rt.m_iopSubsystem && !rt.m_iopSubsystem->saveStateClean(why))
+            return false;
+        // LOCAL PATCH (co-op): its own steps at rest, player 1's camera in place (ps2_coop.cpp)
+        extern bool ps2xCoopSaveStateClean(uint8_t *, std::string &);
+        if (!ps2xCoopSaveStateClean(rt.m_memory.getRDRAM(), why))
             return false;
         return true;
     }
@@ -240,9 +253,9 @@ struct PS2SaveStateAccess
         return !in.failed();
     }
 
-    static bool save(PS2Runtime &rt, int slot)
+    // The whole machine as bytes (what a slot file holds).
+    static std::vector<uint8_t> toBytes(PS2Runtime &rt, bool &haveVram)
     {
-        const auto t0 = std::chrono::steady_clock::now();
         Writer out;
         out.raw(kMagic, sizeof(kMagic));
         out.u32(kVersion);
@@ -256,60 +269,33 @@ struct PS2SaveStateAccess
         out.bytes(iop);
         out.section("gs");
         std::vector<uint8_t> vram(RRV_PCSX2_GS_BRIDGE_LOCAL_MEMORY_BYTES);
-        const bool haveVram = ps2x::pcsx2gs::readVram(vram.data(), static_cast<uint32_t>(vram.size()));
+        haveVram = ps2x::pcsx2gs::readVram(vram.data(), static_cast<uint32_t>(vram.size()));
         out.pod(haveVram);
         if (haveVram)
             out.bytes(vram);
         ps2_stubs::ps2xCdSaveState(out);
         ps2xCriRnaSaveState(out);
         out.section("end");
-
-        const std::filesystem::path path = slotPath(slot);
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        const std::filesystem::path temp = path.string() + ".tmp";
+        // (netplay, after "end": older builds stop reading before it) the drawing-job numbers NetFinishPoll events use
+        if (ps2x::deterministic())
         {
-            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char *>(out.data().data()), static_cast<std::streamsize>(out.data().size()));
-            if (!file)
-            {
-                setStatus("Save failed: could not write " + path.string());
-                return false;
-            }
+            out.section("netplay-finish");
+            out.podVector(rt.m_memory.netplayCountsSave());
+            out.section("netplay-statics"); // (the port's own gameplay variables: runtime/ps2_netstate.h)
+            out.podVector(ps2x::netstate::save());
         }
-        std::filesystem::rename(temp, path, ec);
-        if (ec)
-        {
-            setStatus("Save failed: " + ec.message());
-            return false;
-        }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        char text[160];
-        std::snprintf(text, sizeof(text), "Saved state to slot %d (%.1f MB, %.0f ms, frame %llu)%s", slot,
-                      out.data().size() / 1048576.0, ms,
-                      static_cast<unsigned long long>(rt.m_eeScheduler->currentVSyncTick()),
-                      haveVram ? "" : " - graphics memory not saved");
-        setStatus(text);
-        return true;
+        return out.data();
     }
 
-    static bool load(PS2Runtime &rt, int slot)
+    // Back from bytes; false (why) when they are not a state of this version or do not load.
+    static bool fromBytes(PS2Runtime &rt, const uint8_t *data, size_t size, std::string &why)
     {
-        const auto t0 = std::chrono::steady_clock::now();
-        const std::filesystem::path path = slotPath(slot);
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
-        {
-            setStatus("No saved state in slot " + std::to_string(slot));
-            return false;
-        }
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        Reader in(bytes.data(), bytes.size());
+        Reader in(data, size);
         char magic[8] = {};
         in.raw(magic, sizeof(magic));
         if (std::memcmp(magic, kMagic, sizeof(magic)) != 0 || in.u32() != kVersion)
         {
-            setStatus("Slot " + std::to_string(slot) + " holds a state from another version");
+            why = "a state from another version";
             return false;
         }
         bool ok = loadMemory(rt, in) && rt.m_eeScheduler->loadState(in) && loadRuntime(rt, in) && in.section("iop-blob");
@@ -330,9 +316,85 @@ struct PS2SaveStateAccess
             }
             ok = ps2_stubs::ps2xCdLoadState(in) && ps2xCriRnaLoadState(in) && in.section("end");
         }
+        if (ok && !in.atEnd() && in.section("netplay-finish"))
+        {
+            std::vector<uint64_t> counts;
+            in.podVector(counts);
+            if (!in.failed())
+                rt.m_memory.netplayCountsLoad(counts);
+            std::vector<uint8_t> statics;
+            if (!in.failed() && !in.atEnd() && in.section("netplay-statics"))
+            {
+                in.podVector(statics);
+                if (!in.failed())
+                    ps2x::netstate::load(statics.data(), statics.size());
+            }
+        }
         if (!ok)
         {
-            setStatus("Load failed (" + (error.empty() ? in.error() : error) + "): restart the game");
+            why = error.empty() ? in.error() : error;
+            return false;
+        }
+        {
+            extern void ps2xCoopStateLoaded(); // LOCAL PATCH (co-op): its steps start from rest (ps2_coop.cpp)
+            ps2xCoopStateLoaded();
+        }
+        return true;
+    }
+
+    static bool save(PS2Runtime &rt, int slot)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool haveVram = false;
+        const std::vector<uint8_t> bytes = toBytes(rt, haveVram);
+
+        const std::filesystem::path path = slotPath(slot);
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        const std::filesystem::path temp = path.string() + ".tmp";
+        {
+            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!file)
+            {
+                setStatus("Save failed: could not write " + path.string());
+                return false;
+            }
+        }
+        std::filesystem::rename(temp, path, ec);
+        if (ec)
+        {
+            setStatus("Save failed: " + ec.message());
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        char text[160];
+        std::snprintf(text, sizeof(text), "Saved state to slot %d (%.1f MB, %.0f ms, frame %llu)%s", slot,
+                      bytes.size() / 1048576.0, ms,
+                      static_cast<unsigned long long>(rt.m_eeScheduler->currentVSyncTick()),
+                      haveVram ? "" : " - graphics memory not saved");
+        setStatus(text);
+        return true;
+    }
+
+    static bool load(PS2Runtime &rt, int slot)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::filesystem::path path = slotPath(slot);
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+        {
+            setStatus("No saved state in slot " + std::to_string(slot));
+            return false;
+        }
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::string why;
+        if (!fromBytes(rt, bytes.data(), bytes.size(), why))
+        {
+            if (why == "a state from another version")
+                setStatus("Slot " + std::to_string(slot) + " holds a state from another version");
+            else
+                setStatus("Load failed (" + why + "): restart the game");
             return false;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -346,8 +408,48 @@ struct PS2SaveStateAccess
 
 namespace ps2x::savestate
 {
-    void requestSave(int slot) { g_saveSlot.store(slot, std::memory_order_release); }
-    void requestLoad(int slot) { g_loadSlot.store(slot, std::memory_order_release); }
+    // (netplay resync, net/ps2_lockstep.cpp) the whole machine as bytes now / back from them now. Only at a clean point:
+    // false and why otherwise (try again a little later). Called where servicePending is (no guest code running).
+    bool captureNow(PS2Runtime &runtime, std::vector<uint8_t> &out, std::string &why)
+    {
+        if (!PS2SaveStateAccess::clean(runtime, why))
+            return false;
+        bool haveVram = false;
+        out = PS2SaveStateAccess::toBytes(runtime, haveVram);
+        return true;
+    }
+    bool restoreNow(PS2Runtime &runtime, const std::vector<uint8_t> &bytes, std::string &why)
+    {
+        if (!PS2SaveStateAccess::clean(runtime, why))
+            return false;
+        if (PS2SaveStateAccess::fromBytes(runtime, bytes.data(), bytes.size(), why))
+            return true;
+        why = "load: " + why; // (the machine may be half loaded now)
+        return false;
+    }
+}
+
+namespace ps2x::savestate
+{
+    // LOCAL PATCH (netplay, 2026-12-04): not in online play - a state saved or loaded on one PC only puts the two games
+    // out of step (the other would not load it)
+    static bool refusedOnline()
+    {
+        if (!ps2xLockstepActive())
+            return false;
+        ps2xNetToast("Save states are off in online play");
+        return true;
+    }
+    void requestSave(int slot)
+    {
+        if (!refusedOnline())
+            g_saveSlot.store(slot, std::memory_order_release);
+    }
+    void requestLoad(int slot)
+    {
+        if (!refusedOnline())
+            g_loadSlot.store(slot, std::memory_order_release);
+    }
 
     namespace
     {
@@ -384,10 +486,21 @@ namespace ps2x::savestate
 
     void servicePending(PS2Runtime &runtime)
     {
+        {
+            ::ps2xLockstepService(runtime); // net/ps2_lockstep.cpp: netplay resync (capture / load)
+        }
         // Test hooks: PS2X_SAVESTATE_AT=<seconds> saves slot 9 then, PS2X_LOADSTATE_AT=<seconds> loads it.
         static const double s_saveAt = std::getenv("PS2X_SAVESTATE_AT") ? std::atof(std::getenv("PS2X_SAVESTATE_AT")) : -1.0;
         static const double s_loadAt = std::getenv("PS2X_LOADSTATE_AT") ? std::atof(std::getenv("PS2X_LOADSTATE_AT")) : -1.0;
         static bool s_savedByHook = false, s_loadedByHook = false;
+        // (netplay resync tests) PS2X_SAVESTATE_AT_TICK=<vblank>: slot 9 at the first clean point from that frame
+        static const uint64_t s_saveAtTick = std::getenv("PS2X_SAVESTATE_AT_TICK") ? std::strtoull(std::getenv("PS2X_SAVESTATE_AT_TICK"), nullptr, 10) : 0u;
+        static bool s_savedByTick = false;
+        if (s_saveAtTick != 0u && !s_savedByTick && runtime.eeScheduler().currentVSyncTick() >= s_saveAtTick)
+        {
+            s_savedByTick = true;
+            g_saveSlot.store(9, std::memory_order_release);
+        }
         if ((s_saveAt >= 0.0 && !s_savedByHook) || (s_loadAt >= 0.0 && !s_loadedByHook))
         {
             const double now = secondsSinceStart();
@@ -430,6 +543,11 @@ namespace ps2x::savestate
         {
             g_saveSlot.store(-1, std::memory_order_release);
             PS2SaveStateAccess::save(runtime, save);
+            // (netplay resync test R0) PS2X_SAVESTATE_RELOAD=1: the saving copy loads its own state at once, as the host
+            // does at a resync, so it goes through the same load steps as the copy that receives it
+            static const bool s_reload = std::getenv("PS2X_SAVESTATE_RELOAD") && std::getenv("PS2X_SAVESTATE_RELOAD")[0] == '1';
+            if (s_reload)
+                PS2SaveStateAccess::load(runtime, save);
         }
         else
         {

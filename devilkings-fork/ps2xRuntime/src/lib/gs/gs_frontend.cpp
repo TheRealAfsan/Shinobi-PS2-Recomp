@@ -965,6 +965,98 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
+    // LOCAL PATCH (co-op split screen test, ps2_coop.cpp / runner_patches.py section 20): the game draws the world twice
+    // a frame and marks each pass with a LABEL (0x62) write whose value carries 'SPLT' and the pass (0 left, 1 right,
+    // 2 end). A pass marker becomes an XYOFFSET write shifted by a quarter of the frame width (so the middle of the view
+    // lands in the middle of its half; contexts 1 and 2 by the marker's order), and while a pass is on every SCISSOR
+    // write is clamped to its half. The end marker puts the frame's own XYOFFSET back.
+    {
+        static int s_pass = -1;          // the pass now drawing, -1 = none
+        static int s_markerCount = 0;    // markers of the current kind seen (context 1, then 2)
+        static uint64_t s_savedOffset[2] = {0, 0};
+        bool copied = false;
+        uint32_t offset = 0;
+        while (offset + 16u <= sizeBytes)
+        {
+            uint64_t lo, hi;
+            std::memcpy(&lo, data + offset, 8);
+            std::memcpy(&hi, data + offset + 8, 8);
+            offset += 16u;
+            const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
+            const uint32_t flg = static_cast<uint32_t>((lo >> 58) & 3u);
+            uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            if (flg != 0u)
+            {
+                const uint32_t bytes = flg == 1u ? ((nloop * nreg * 8u + 15u) & ~15u) : nloop * 16u;
+                offset += std::min(bytes, sizeBytes - offset);
+                continue;
+            }
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+                for (uint32_t r = 0; r < nreg; ++r, offset += 16u)
+                {
+                    if (offset + 16u > sizeBytes)
+                        break;
+                    if (((hi >> (r * 4u)) & 0xFu) != 0xEu)
+                        continue;
+                    uint64_t value, addr;
+                    std::memcpy(&value, data + offset, 8);
+                    std::memcpy(&addr, data + offset + 8, 8);
+                    addr &= 0xFFu;
+                    const uint32_t width = std::max<uint32_t>(64u, m_ctx[0].frame.fbw * 64u);
+                    if (addr == 0x62u && (value >> 32) == 0x53504C54u)
+                    {
+                        const int kind = static_cast<int>(value & 0xFFu);
+                        if (!copied)
+                        {
+                            m_splitScratch.assign(data, data + sizeBytes);
+                            copied = true;
+                        }
+                        static int s_lastKind = -2;
+                        s_markerCount = kind == s_lastKind ? s_markerCount + 1 : 0;
+                        s_lastKind = kind;
+                        const int ci = std::min(s_markerCount, 1);
+                        if (kind == 0 && s_pass < 0)
+                            for (int c = 0; c < 2; ++c)
+                                s_savedOffset[c] = (uint64_t(m_ctx[c].xyoffset.ofy) << 32) | m_ctx[c].xyoffset.ofx;
+                        uint64_t ofs = s_savedOffset[ci];
+                        if (kind == 0 || kind == 1)
+                        {
+                            s_pass = kind;
+                            const int shift = static_cast<int>(width / 4u) * 16 * (kind == 0 ? 1 : -1);
+                            const uint32_t ofx = static_cast<uint32_t>(static_cast<int>(ofs & 0xFFFFu) + shift) & 0xFFFFu;
+                            ofs = (ofs & ~0xFFFFull) | ofx;
+                        }
+                        else
+                            s_pass = -1;
+                        const uint64_t newAddr = 0x18u + static_cast<uint64_t>(ci); // XYOFFSET_1 / _2
+                        std::memcpy(m_splitScratch.data() + offset, &ofs, 8);
+                        std::memcpy(m_splitScratch.data() + offset + 8, &newAddr, 8);
+                    }
+                    else if (s_pass >= 0 && (addr == 0x40u || addr == 0x41u))
+                    {
+                        const uint32_t half = width / 2u;
+                        const uint32_t lo0 = s_pass == 0 ? 0u : half, hi0 = s_pass == 0 ? half - 1u : width - 1u;
+                        uint32_t x0 = static_cast<uint32_t>(value & 0x7FFu), x1 = static_cast<uint32_t>((value >> 16) & 0x7FFu);
+                        x0 = std::max(x0, lo0);
+                        x1 = std::min(x1, hi0);
+                        if (x1 < x0)
+                            x1 = x0;
+                        const uint64_t nv = (value & ~0x07FF07FFull) | uint64_t(x0) | (uint64_t(x1) << 16);
+                        if (!copied)
+                        {
+                            m_splitScratch.assign(data, data + sizeBytes);
+                            copied = true;
+                        }
+                        std::memcpy(m_splitScratch.data() + offset, &nv, 8);
+                    }
+                }
+        }
+        if (copied)
+            data = m_splitScratch.data();
+    }
+
     if (ps2x::hud::active())
     {
         ps2x::hud::GsState hudState;
@@ -1941,6 +2033,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_privRegs->siglblid = (m_privRegs->siglblid & 0xFFFFFFFF00000000ULL) | lo;
             m_privRegs->csr.fetch_or(0x1);
         }
+        {
+            extern std::atomic<uint32_t> g_ps2GsSignalEventsVif1, g_ps2GsSignalEventsOther; // ps2_memory.cpp (netplay)
+            extern bool ps2OnVif1Thread();
+            (ps2OnVif1Thread() ? g_ps2GsSignalEventsVif1 : g_ps2GsSignalEventsOther).fetch_add(1u, std::memory_order_relaxed);
+        }
         break;
     }
     case GS_REG_FINISH:
@@ -1953,6 +2050,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         if (m_privRegs)
             m_privRegs->csr.fetch_or(0x2);
         g_ps2GsFinishEvents.fetch_add(1u, std::memory_order_relaxed);
+        {
+            extern std::atomic<uint32_t> g_ps2GsFinishEventsVif1, g_ps2GsFinishEventsOther; // ps2_memory.cpp (netplay)
+            extern bool ps2OnVif1Thread();
+            (ps2OnVif1Thread() ? g_ps2GsFinishEventsVif1 : g_ps2GsFinishEventsOther).fetch_add(1u, std::memory_order_relaxed);
+        }
         break;
     }
     case GS_REG_LABEL:

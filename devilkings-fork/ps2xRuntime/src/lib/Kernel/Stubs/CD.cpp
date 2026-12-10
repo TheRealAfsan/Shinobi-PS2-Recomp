@@ -1,3 +1,4 @@
+#include "runtime/ps2_netplay_mode.h"
 #include "Common.h"
 #include "CD.h"
 #include "MPEG.h"
@@ -543,13 +544,10 @@ namespace ps2_stubs
             return;
         }
 
-        std::time_t now = std::time(nullptr);
+        // LOCAL PATCH (netplay R1): the session clock in netplay mode (runtime/ps2_netplay_mode.h).
+        const std::time_t now = ps2x::deterministic() ? ps2x::netClockNow() : std::time(nullptr);
         std::tm localTm{};
-#ifdef _WIN32
-        localtime_s(&localTm, &now);
-#else
-        localtime_r(&now, &localTm);
-#endif
+        ps2x::gameLocalTime(now, localTm);
 
         // sceCdCLOCK format (BCD fields).
         clockData[0] = 0;

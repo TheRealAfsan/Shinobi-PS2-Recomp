@@ -42,6 +42,7 @@ namespace ps2x::pcsx2gs
 
 namespace fs = std::filesystem;
 
+int ps2xLockstepLocalPort(); // net/ps2_lockstep.cpp: 0 host, 1 guest, -1 not online
 namespace ps2x::ingame
 {
 #if defined(_WIN32)
@@ -126,7 +127,13 @@ namespace ps2x::ingame
             js << ",stateSlot:" << ps2x::savestate::currentSlot() << ",stateSlots:[";
             for (int slot = 1; slot <= ps2x::savestate::kSlots; ++slot)
                 js << (slot > 1 ? "," : "") << '"' << ps2x::savestate::slotLabel(slot) << '"';
-            js << "]};";
+            js << "]";
+            // (2026-12-05, online) the session role: the last button leaves the session ("" = not online)
+            {
+                const int port = ps2xLockstepLocalPort();
+                js << ",online:\"" << (port == 0 ? "host" : port == 1 ? "guest" : "") << "\"";
+            }
+            js << "};";
             return js.str();
         }
 

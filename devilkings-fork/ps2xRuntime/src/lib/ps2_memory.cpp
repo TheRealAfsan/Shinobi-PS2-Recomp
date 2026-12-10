@@ -1,3 +1,4 @@
+#include "runtime/ps2_netplay_mode.h"
 #include "ThreadNaming.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -26,6 +27,16 @@ static const bool s_noGsPrivSync = std::getenv("PS2X_NO_GSPRIV_SYNC") != nullptr
 #include <chrono>
 
 std::atomic<uint32_t> g_ps2GsFinishEvents{0u};
+// LOCAL PATCH (netplay perf, 2026-12-04): the same FINISH signals split by thread - the VIF1 thread's (recorded per
+// drawing job, PS2Memory::vif1FinishCountAt) and any other thread's (the EE's own, in order with the game)
+std::atomic<uint32_t> g_ps2GsFinishEventsVif1{0u}, g_ps2GsFinishEventsOther{0u};
+std::atomic<uint32_t> g_ps2GsSignalEventsVif1{0u}, g_ps2GsSignalEventsOther{0u};
+// (netplay, EeScheduler NetFinishPoll) CSR's SIGNAL / FINISH bits as the game sees them: set at the fixed point the
+// drawing's signals are taken, cleared by the game's write-one-to-clear. Used while ps2xNetCsrShadow().
+std::atomic<uint32_t> g_ps2NetCsrBits{0u};
+uint32_t g_ps2NetSignalSeen = 0u; // (EeScheduler NetFinishPoll) SIGNAL count already turned into the CSR bit
+extern bool ps2xNetCsrShadow(); // EeScheduler.cpp
+static constexpr uint64_t kVif1FinishRing = 1u << 16;
 
 // syncVif1 for a reason: remembers which address / code path asked, so the stats can say what the game's CPU waits on.
 #define SYNC_VIF1_AT(addr) \
@@ -334,9 +345,14 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
     return basePage * 2048 + y * strideBytes + x * 4;
 }
 
+// LOCAL PATCH (netplay, 2026-12-05): the drawing jobs queued so far, for ps2_coop.cpp (player 2's FINISH, EeScheduler)
+static PS2Memory *s_ps2xNetMemory = nullptr;
+uint64_t ps2xVif1QueuedNow() { return s_ps2xNetMemory ? s_ps2xNetMemory->vif1QueuedCount() : 0u; }
+
 PS2Memory::PS2Memory()
     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
 {
+    s_ps2xNetMemory = this;
     ps2SetScratchpadHostPtr(nullptr);
     const char *vif1Thread = std::getenv("PS2X_VIF1_THREAD");
     m_vif1Async = vif1Thread && vif1Thread[0] == '1';
@@ -783,6 +799,8 @@ int32_t PS2Memory::tlbProbe(uint32_t vpn) const
     return -1;
 }
 
+void ps2xNetIoNote(uint32_t address, uint64_t value); // ps2_netplay_hash.cpp (PS2X_NET_IOTRACE)
+
 uint8_t PS2Memory::read8(uint32_t address)
 {
     const bool scratch = isScratchpad(address);
@@ -862,7 +880,19 @@ uint32_t PS2Memory::read32(uint32_t address)
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
-            uint64_t val = gs_regs.csr.load();
+            // LOCAL PATCH (netplay T3): in netplay mode the status bits (SIGNAL / FINISH) show exactly the drawing the game
+            // has sent so far: wait for the VIF1 thread first, as the other GS registers do. Live, they showed how far
+            // this PC's thread had got.
+            uint64_t val = 0;
+            if (ps2xNetCsrShadow()) // (netplay perf: the fixed-point bits, no wait)
+                val = (gs_regs.csr.load() & ~0x3ull) | g_ps2NetCsrBits.load(std::memory_order_relaxed);
+            else
+            {
+                if (ps2x::deterministic())
+                    SYNC_VIF1_AT(address);
+                val = gs_regs.csr.load();
+            }
+            ps2xNetIoNote(address, val);
             return (uint32_t)(val >> (off * 8));
         }
         SYNC_VIF1_AT(address);
@@ -910,7 +940,17 @@ uint64_t PS2Memory::read64(uint32_t address)
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
-            return gs_regs.csr.load();
+            uint64_t val = 0;
+            if (ps2xNetCsrShadow())
+                val = (gs_regs.csr.load() & ~0x3ull) | g_ps2NetCsrBits.load(std::memory_order_relaxed);
+            else
+            {
+                if (ps2x::deterministic()) // netplay T3, as in read32
+                    SYNC_VIF1_AT(address);
+                val = gs_regs.csr.load();
+            }
+            ps2xNetIoNote(address, val);
+            return val;
         }
         SYNC_VIF1_AT(address);
         uint64_t *reg = gsRegPtr(gs_regs, address);
@@ -1079,6 +1119,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             // CSR: bits 0..1 of the low dword are write-one-to-clear status bits.
             // Done as a single atomic RMW -- see writeCsrHalf's comment.
             writeCsrHalf(gs_regs.csr, off, value);
+            if (off == 0u)
+                g_ps2NetCsrBits.fetch_and(~(value & 0x3u), std::memory_order_relaxed);
             if (off == 0u && (value & 0x200u) != 0u) // CSR.RESET: the PCSX2 GS resets its GIF/draw state like the real one
             {
                 SYNC_VIF1_AT(address);
@@ -1146,6 +1188,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
             // CSR: bits 0..1 are write-one-to-clear status bits. Done as a single
             // atomic RMW -- see writeCsrFull's comment.
             writeCsrFull(gs_regs.csr, value);
+            g_ps2NetCsrBits.fetch_and(~static_cast<uint32_t>(value & 0x3u), std::memory_order_relaxed);
             if ((value & 0x200u) != 0u)
             {
                 SYNC_VIF1_AT(address);
@@ -1384,8 +1427,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if ((address >= 0x10003000u && address < 0x10004000u) || (address >= 0x10008000u && address < 0x1000F000u))
         dmaTrace("wr %08x=%08x", address, value);
     // Starting another VIF1 transfer only queues it behind the ones in flight.
+    // LOCAL PATCH (speed, co-op): with fast completion every transfer's data is copied and its channel completed when it is
+    // queued, so the VIF1 thread never touches the channel's registers (0x10009000..0x100090ff): the game setting MADR /
+    // QWC / TADR for its next transfer does not have to wait for the queue to drain. It did, before every kick, which
+    // tied the game to the VIF1 thread (235 ms/s of waiting in co-op). PS2X_VIF1_REG_NOSYNC=1 skips the wait; the wait then
+    // only moves to D_STAT, as the VIF1 thread itself is the limit, so it stays off.
+    // (2026-12-04, netplay) in netplay mode it is on by default, with D_STAT too: there the vblank no longer waits for the
+    // drawing (EeScheduler NetFinishPoll), and these waits were the rest (both PCs ~59.1 -> 59.8 fps, the same game).
+    // PS2X_VIF1_REG_NOSYNC=0 turns it off.
+    static const bool s_regSync = []() {
+        const char *e = std::getenv("PS2X_VIF1_REG_NOSYNC");
+        return e ? e[0] == '0' : !ps2x::deterministic();
+    }(); // (tested 2026-11-23 in normal play: no gain, off by default)
+    const bool channelRegister = (address >= 0x10009000u && address < 0x10009100u) ||
+                                 (address == 0x1000E010u && ps2x::deterministic()); // (D_STAT, see above)
     if (m_vif1Async && (vif1SyncAddress(address) || (isGsPrivReg(address) && !s_noGsPrivSync)) &&
-        !(address == 0x10009000u && (value & 0x100u) != 0u))
+        !(address == 0x10009000u && (value & 0x100u) != 0u) && !(channelRegister && m_vif1FastComplete && !s_regSync))
         SYNC_VIF1_AT(address);
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
@@ -1893,6 +1950,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     enqueueTransfer(madr, qwc);
                 }
 
+                {
+                    extern std::atomic<uint32_t> g_ps2xDmaKicks; // LOCAL DEBUG (split screen): VIF1 / GIF transfers started
+                    if (channelBase == 0x10009000u || channelBase == 0x1000A000u)
+                        g_ps2xDmaKicks.fetch_add(1u, std::memory_order_relaxed);
+                }
                 const bool autoProcessTransfers =
                     (channelBase == 0x1000A000u) ? (m_gifPacketCallback || m_gifArbiter != nullptr) : true;
                 if (channelBase == 0x10009000u && m_vif1Async)
@@ -2456,6 +2518,8 @@ void PS2Memory::enableVif1ThreadByDefault()
     std::fprintf(stderr, "[vif1] fast DMA completion %s\n", m_vif1FastComplete ? "on" : "off (PS2X_VIF1_FAST_COMPLETE=0)");
 }
 
+std::atomic<uint32_t> g_ps2xDmaKicks{0};
+
 void PS2Memory::queueVif1Transfers()
 {
     if (m_pendingVif1Transfers.empty())
@@ -2520,6 +2584,8 @@ void PS2Memory::queueVif1Transfers()
 }
 
 extern std::atomic<uint64_t> g_ps2Vif1IdleNs; // defined below, with the other wait counters
+
+bool ps2OnVif1Thread() { return t_onVif1Thread; } // (gs_frontend.cpp: which thread a FINISH came from)
 
 void PS2Memory::vif1ThreadMain()
 {
@@ -2597,6 +2663,11 @@ void PS2Memory::vif1ThreadMain()
         {
             std::lock_guard<std::mutex> lock(m_vif1Mutex);
             ++m_vif1Finished;
+            if (m_vif1FinishRing.empty())
+                m_vif1FinishRing.assign(kVif1FinishRing, 0u);
+            m_vif1FinishRing[m_vif1Finished & (kVif1FinishRing - 1u)] =
+                g_ps2GsFinishEventsVif1.load(std::memory_order_relaxed) |
+                (static_cast<uint64_t>(g_ps2GsSignalEventsVif1.load(std::memory_order_relaxed)) << 32);
             if (m_vif1JobRanVu1)
             {
                 m_vif1StopBits = m_vif1JobStopBits;
@@ -2829,6 +2900,74 @@ void PS2Memory::syncVif1()
     dmaTrace("ee resumes");
     if (owner)
         applyVif1Completions();
+}
+
+// LOCAL PATCH (netplay perf, 2026-12-04, EeScheduler NetFinishPoll): the FINISH signals of the first `queued` drawing
+// jobs. Waits for the VIF1 thread to get that far only; the jobs queued after it may still run (normal play overlaps the
+// drawing with the next frame the same way). The same on every PC: job n always gives the same signals.
+uint64_t PS2Memory::vif1FinishCountAtPacked(uint64_t queued)
+{
+    if (!m_vif1Async || queued == 0u)
+        return 0u;
+    const auto start = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(m_vif1Mutex);
+    m_vif1DoneCv.wait(lock, [&]() { return m_vif1Stop || m_vif1Finished >= queued; });
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    g_ps2Vif1EeWaitNs.fetch_add(ns, std::memory_order_relaxed);
+    addWaitByAddress(0xFFFF0040u, ns);
+    if (m_vif1Stop || m_vif1FinishRing.empty())
+        return 0u;
+    if (m_vif1Finished - queued >= kVif1FinishRing)
+    {
+        static bool s_logged = false;
+        if (!s_logged)
+        {
+            s_logged = true;
+            std::fprintf(stderr, "[vif1] FINISH ring overrun (%llu jobs ahead): netplay may go out of sync\n",
+                         static_cast<unsigned long long>(m_vif1Finished - queued));
+        }
+    }
+    return m_vif1FinishRing[queued & (kVif1FinishRing - 1u)];
+}
+
+std::vector<uint64_t> PS2Memory::netplayCountsSave()
+{
+    std::lock_guard<std::mutex> lock(m_vif1Mutex);
+    const uint64_t queued = m_vif1Queued.load(std::memory_order_acquire);
+    std::vector<uint64_t> v{1u, queued, g_ps2GsFinishEventsVif1.load(), g_ps2GsFinishEventsOther.load(),
+                            g_ps2GsSignalEventsVif1.load(), g_ps2GsSignalEventsOther.load(), g_ps2NetCsrBits.load(),
+                            g_ps2NetSignalSeen, 0u};
+    // the ring entries of the last jobs (a pending NetFinishPoll names one of them)
+    const uint64_t n = m_vif1FinishRing.empty() ? 0u : std::min<uint64_t>(queued, 8192u);
+    v[8] = n;
+    for (uint64_t q = queued + 1u - n; n && q <= queued; ++q)
+    {
+        v.push_back(q);
+        v.push_back(m_vif1FinishRing[q & (kVif1FinishRing - 1u)]);
+    }
+    return v;
+}
+
+void PS2Memory::netplayCountsLoad(const std::vector<uint64_t> &v)
+{
+    if (v.size() < 9u || v[0] != 1u)
+        return;
+    std::lock_guard<std::mutex> lock(m_vif1Mutex);
+    const uint64_t queued = v[1];
+    m_vif1Queued.store(queued, std::memory_order_release);
+    m_vif1Finished = queued;
+    m_vif1Applied = queued;
+    g_ps2GsFinishEventsVif1.store(static_cast<uint32_t>(v[2]));
+    g_ps2GsFinishEventsOther.store(static_cast<uint32_t>(v[3]));
+    g_ps2GsSignalEventsVif1.store(static_cast<uint32_t>(v[4]));
+    g_ps2GsSignalEventsOther.store(static_cast<uint32_t>(v[5]));
+    g_ps2NetCsrBits.store(static_cast<uint32_t>(v[6]));
+    g_ps2NetSignalSeen = static_cast<uint32_t>(v[7]);
+    if (m_vif1FinishRing.empty())
+        m_vif1FinishRing.assign(kVif1FinishRing, 0u);
+    for (size_t i = 9; i + 1u < v.size(); i += 2)
+        m_vif1FinishRing[v[i] & (kVif1FinishRing - 1u)] = v[i + 1u];
 }
 
 void PS2Memory::pollVif1()
@@ -3290,7 +3429,16 @@ int PS2Memory::pollDmaRegisters()
     return 0;
 }
 
+
+// LOCAL PATCH (netplay test tool): every hardware register read the game makes is noted for PS2X_NET_IOTRACE.
 uint32_t PS2Memory::readIORegister(uint32_t address)
+{
+    const uint32_t value = readIORegisterImpl(address);
+    ps2xNetIoNote(address, value);
+    return value;
+}
+
+uint32_t PS2Memory::readIORegisterImpl(uint32_t address)
 {
     // LOCAL DEBUG (PS2X_DMA_DEBUG): count reads of the VIF1/GIF DMA control registers (the game polls
     // them before every drawing kick), and show the value returned.

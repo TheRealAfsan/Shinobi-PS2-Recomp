@@ -1,5 +1,9 @@
+#include "net/ps2_lockstep.h"
+#include "runtime/ps2_netplay_mode.h"
+#include "runtime/ps2_netstate.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_savestate.h" // LOCAL PATCH (save states)
+#include "net/ps2_netplay.h"        // LOCAL PATCH (online: the bottom-left session lines)
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "runtime/ps2_profiler.h"
@@ -43,8 +47,15 @@
 extern "C" void rlDrawRenderBatchActive(void); // raylib rlgl.h: draws the queued shapes and text now
 extern "C" void rlSetBlendFactors(int glSrcFactor, int glDstFactor, int glEquation); // raylib rlgl.h (BLEND_CUSTOM)
 #include "runtime/ps2_intro_video.h"
+#include "runtime/ps2_fmv_replace.h"
 #include "runtime/ps2_ingame_menu.h"
 #include <memory>
+// LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
+static bool ps2xEnvOn_PS2X_STATS_LOG() { static const bool on = std::getenv("PS2X_STATS_LOG") != nullptr; return on; }
+// LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
+static bool ps2xEnvOn_PS2X_HOST_FPS60() { static const bool on = std::getenv("PS2X_HOST_FPS60") != nullptr; return on; }
+// LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
+static bool ps2xEnvOn_PS2X_NO_VIF1_SYNC_ON_PRESENT() { static const bool on = std::getenv("PS2X_NO_VIF1_SYNC_ON_PRESENT") != nullptr; return on; }
 
 void ps2xCriRnaMix(int16_t *out, size_t frames); // ps2_cri_rna.cpp (GitHub issue #2)
 #if defined(_WIN32)
@@ -483,6 +494,7 @@ namespace
 // LOCAL PATCH: 48 kHz stereo frames handed to the sound card so far (= the position in captures/audio_played.raw), so a
 // problem marked with F12 can be found in the recording.
 std::atomic<uint64_t> g_ps2AudioPlayedFrames{0};
+void ps2xNetAudio(const int16_t *stereo, unsigned int frames); // LOCAL PATCH (online co-op): src/lib/net/ps2_netplay_audio.cpp
 
 namespace
 {
@@ -499,8 +511,30 @@ namespace
         if (ps2x::iop::IopSubsystem *iop = g_spu2AudioSource.load())
             produced = iop->readAudio(out, frames);
         std::fill(out + produced * 2u, out + static_cast<size_t>(frames) * 2u, int16_t{0});
+        // (2026-12-05, user online: "laptop sound is bad") sound the game had not made in time (played as silence: a
+        // crackle), counted and logged every 10 s - online the game waits for the other player's input, and a slow PC
+        // may run its sound dry then
+        {
+            static uint64_t s_total = 0u, s_short = 0u, s_shortCalls = 0u, s_calls = 0u;
+            s_total += frames;
+            ++s_calls;
+            if (produced < frames)
+            {
+                s_short += frames - produced;
+                ++s_shortCalls;
+            }
+            if (s_total >= 480000u)
+            {
+                if (s_short > 0u)
+                    std::fprintf(stderr, "[audio] %.1f%% of the sound came late (silence) in the last 10 s: %llu of %llu callbacks short\n",
+                                 100.0 * static_cast<double>(s_short) / static_cast<double>(s_total),
+                                 static_cast<unsigned long long>(s_shortCalls), static_cast<unsigned long long>(s_calls));
+                s_total = s_short = s_shortCalls = s_calls = 0u;
+            }
+        }
         // LOCAL PATCH (GitHub issue #2): CRI's streamed audio, played on the PC (ps2_cri_rna.cpp).
         ps2xCriRnaMix(out, frames);
+        ::ps2xNetAudio(out, frames); // LOCAL PATCH (online co-op: the sound to the guest, src/lib/net)
 
         // PS2X_AUDIO_DUMP=<file>: append the played 48 kHz stereo s16 PCM.
         static FILE *s_dump = []() -> FILE *
@@ -650,7 +684,7 @@ namespace
 
 void ps2xMouseAimAdd(float dx, float dy)
 {
-    if (GetTime() - g_mouseAimRead.load(std::memory_order_relaxed) > 0.25)
+    if (!ps2x::deterministic() && GetTime() - g_mouseAimRead.load(std::memory_order_relaxed) > 0.25)
     {
         g_mouseAimX.store(0.0f, std::memory_order_relaxed); // the camera is not listening: nothing piles up
         g_mouseAimY.store(0.0f, std::memory_order_relaxed);
@@ -665,6 +699,73 @@ void ps2xMouseAimAdd(float dx, float dy)
 // yes while mouse movement waits (ps2xMouseAimWants). g_ps2MouseFakePush stays false (an earlier pushed-stick attempt).
 std::atomic<bool> g_ps2MouseFakePush{false};
 bool ps2xMouseAimWants();
+
+// LOCAL PATCH (netplay I2, 2026-12-04): in netplay mode the mouse reaches the camera only through the frame's input.
+// Latch (window side): the movement waiting here becomes whole camera units in the input of the port that has the
+// keyboard and mouse, once per frame, with that player's own invert settings. Deliver (game side): the input the game was
+// given for that frame (from this PC, a recording or the other PC) adds to that port's game-side total; the port's camera
+// takes it. Unread for 15 frames -> dropped (a menu, a cutscene), counted in frames, so the same on both PCs.
+uint32_t ps2xCoopPortMask(int port);
+bool ps2xCoopP2CameraRunning();
+namespace
+{
+    int32_t g_detAim[2][2] = {};
+    uint64_t g_detAimTaken[2] = {0u, 0u};
+    uint64_t g_detAimDelivered[2] = {~0ull, ~0ull};
+    int mouseOwnerPort()
+    {
+        if (ps2xLockstepActive())
+            return 0; // lockstep: this PC's mouse is always sampled with its own devices (port 1's pipeline)
+        const uint32_t m0 = ps2xCoopPortMask(0);
+        if (m0 == ~0u)
+            return 0;
+        return (ps2xCoopPortMask(1) & (1u << 8)) ? 1 : 0;
+    }
+}
+void ps2xMouseAimLatch(int port, int &ax, int &ay)
+{
+    ax = ay = 0;
+    if (port != mouseOwnerPort() || !g_ps2MouseLookActive.load(std::memory_order_relaxed))
+        return;
+    // (online, [online] controls = controller: the mouse is not this player's; its movement is dropped)
+    if (ps2xLockstepActive() && (ps2xCoopPortMask(0) & (1u << 8)) == 0u)
+    {
+        g_mouseAimX.store(0.0f, std::memory_order_relaxed);
+        g_mouseAimY.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+    auto takeWhole = [](std::atomic<float> &pending) {
+        const float all = pending.exchange(0.0f, std::memory_order_relaxed);
+        const float whole = std::trunc(all);
+        pending.fetch_add(all - whole, std::memory_order_relaxed);
+        return static_cast<int>(whole);
+    };
+    ax = takeWhole(g_mouseAimX);
+    ay = takeWhole(g_mouseAimY);
+    if (ps2x::settings::getBool("input", "invert_camera_x"))
+        ax = -ax;
+    if (ps2x::settings::getBool("input", "invert_camera_y"))
+        ay = -ay;
+}
+void ps2xMouseAimDeliver(int port, uint64_t tick, int ax, int ay)
+{
+    if (port < 0 || port > 1 || g_detAimDelivered[port] == tick)
+        return;
+    g_detAimDelivered[port] = tick;
+    if (tick > g_detAimTaken[port] + 15u)
+        g_detAim[port][0] = g_detAim[port][1] = 0;
+    g_detAim[port][0] += ax;
+    g_detAim[port][1] += ay;
+}
+static int detAimCamera() { return ps2xCoopP2CameraRunning() ? 1 : 0; }
+static int detAimTake(int axis)
+{
+    const int cam = detAimCamera();
+    g_detAimTaken[cam] = ps2x::netTick.load(std::memory_order_relaxed);
+    const int v = g_detAim[cam][axis];
+    g_detAim[cam][axis] = 0;
+    return v;
+}
 bool ps2xMouseAimPending()
 {
     return std::fabs(g_mouseAimX.load(std::memory_order_relaxed)) >= 1.0f ||
@@ -673,15 +774,36 @@ bool ps2xMouseAimPending()
 
 bool ps2xMouseAimWants()
 {
+    if (ps2x::deterministic())
+    {
+        const int cam = detAimCamera();
+        return g_detAim[cam][0] != 0 || g_detAim[cam][1] != 0;
+    }
     return g_ps2MouseLookActive.load(std::memory_order_relaxed) && ps2xMouseAimPending();
 }
 
 // From the camera hooks: the stick value the game read, plus the mouse movement since the last read.
 void ps2xPlayHeartbeat(); // ps2_hud_mod.cpp: the stage camera runs only while playing
+// LOCAL PATCH (co-op mouse camera, user 2026-11-26: "moving the mouse moves player 1's camera"): in co-op the game's
+// camera code runs twice a frame (player 1's, then player 2's: ps2_coop.cpp ps2xCoopCamStep) and player 1's took all the
+// mouse movement. The mouse now turns only the camera of the player given the keyboard and mouse (kb1, mask bit 8).
+uint32_t ps2xCoopPortMask(int port);
+bool ps2xCoopP2CameraRunning();
+static bool mouseForThisCamera()
+{
+    const uint32_t m0 = ps2xCoopPortMask(0);
+    if (m0 == ~0u)
+        return true; // no co-op (or not in a stage): as before
+    const int camera = ps2xCoopP2CameraRunning() ? 1 : 0;
+    const int owner = (ps2xCoopPortMask(1) & (1u << 8)) ? 1 : (m0 & (1u << 8)) ? 0 : -1;
+    return owner == camera;
+}
 int ps2xMouseAimX(int stick)
 {
     ps2xPlayHeartbeat();
-    if (!g_ps2MouseLookActive.load(std::memory_order_relaxed))
+    if (ps2x::deterministic())
+        return stick + detAimTake(0);
+    if (!g_ps2MouseLookActive.load(std::memory_order_relaxed) || !mouseForThisCamera())
         return stick;
     if (g_ps2MouseFakePush.load(std::memory_order_relaxed))
         stick = 0;
@@ -691,7 +813,9 @@ int ps2xMouseAimX(int stick)
 int ps2xMouseAimY(int stick)
 {
     ps2xPlayHeartbeat();
-    if (!g_ps2MouseLookActive.load(std::memory_order_relaxed))
+    if (ps2x::deterministic())
+        return stick + detAimTake(1);
+    if (!g_ps2MouseLookActive.load(std::memory_order_relaxed) || !mouseForThisCamera())
         return stick;
     if (g_ps2MouseFakePush.load(std::memory_order_relaxed))
         stick = 0;
@@ -704,6 +828,23 @@ extern std::atomic<float> g_ps2MouseStickY;          // Pad.cpp
 static std::atomic<uint64_t> s_newFrames{0};
 extern std::atomic<uint64_t> g_ps2Vif1EeWaitNs; // ps2_memory.cpp
 extern std::atomic<uint64_t> g_ps2Vif1IdleNs;   // ps2_memory.cpp
+// LOCAL PATCH (netplay lockstep perf, ps2_coop.cpp ps2xSplitAfterKick): whose view the VIF1 drawing now in progress is
+// (0 whole, 1 player 1's, 2 player 2's); set in order with the transfers. Hidden = the other player's, in lockstep.
+std::atomic<int> g_ps2xVif1ContentView{0};
+static bool ps2xVif1HiddenView()
+{
+    static const bool s_off = [] { const char *e = std::getenv("PS2X_NET_DRAW_BOTH"); return e && e[0] == '1'; }();
+    const int view = g_ps2xVif1ContentView.load(std::memory_order_relaxed);
+    if (view == 0 || s_off)
+        return false;
+    const int port = ps2xLockstepLocalPort();
+    return port >= 0 && view != port + 1;
+}
+static bool ps2xNetHiddenVuSkip()
+{
+    static const bool s_skip = [] { const char *e = std::getenv("PS2X_NET_HIDDEN_VU"); return e && std::string(e) == "skip"; }();
+    return s_skip;
+}
 std::vector<std::pair<uintptr_t, uint64_t>> ps2x_takeVif1WaitCallers(); // ps2_memory.cpp
 
 // LOCAL PATCH: performance recorder. Always on (PS2X_PERF=0 turns it off): one CSV row per second in captures/perf_<date>.csv with
@@ -743,6 +884,26 @@ static std::mutex g_widescreenMutex;
 static uint64_t g_widescreenVersion = 0;
 static double g_widescreenShapeValue = 4.0 / 3.0;
 
+// LOCAL PATCH (netplay, 2026-12-05): "auto" as the nearest named shape for this PC's monitor. In netplay the camera's
+// width changes the game's memory, so both PCs must use the same one: the host sends this name in the session pack
+// (ps2_lockstep.cpp) and uses it itself, instead of its monitor's exact shape.
+std::string ps2xAutoAspectPreset()
+{
+    double shape = 16.0 / 9.0;
+#if defined(_WIN32)
+    const int w = GetSystemMetrics(0 /* SM_CXSCREEN */), h = GetSystemMetrics(1 /* SM_CYSCREEN */);
+    if (w > 0 && h > 0)
+        shape = static_cast<double>(w) / static_cast<double>(h);
+#endif
+    const std::pair<const char *, double> presets[] = {{"4:3", 4.0 / 3.0}, {"16:9", 16.0 / 9.0}, {"21:9", 64.0 / 27.0}, {"32:9", 32.0 / 9.0}};
+    const char *best = "16:9";
+    double bestError = 1e9;
+    for (const auto &[name, value] : presets)
+        if (std::fabs(std::log(shape / value)) < bestError)
+            bestError = std::fabs(std::log(shape / value)), best = name;
+    return best;
+}
+
 double ps2xWidescreenShape()
 {
     const uint64_t version = ps2x::settings::version();
@@ -753,7 +914,9 @@ double ps2xWidescreenShape()
     static std::string s_lastAspect = "-";
     g_widescreenShapeValue = [&]() -> double
     {
-        const std::string aspect = ps2x::settings::get("video", "aspect");
+        std::string aspect = ps2x::settings::get("video", "aspect");
+        if (aspect == "auto" && ps2x::deterministic())
+            aspect = ps2xAutoAspectPreset();
         const bool changed = aspect != s_lastAspect;
         s_lastAspect = aspect;
         double shape = 4.0 / 3.0;
@@ -785,6 +948,12 @@ static std::atomic<uint32_t> g_widescreenScreen{0};
 static std::atomic<uint32_t> g_widescreenGp{0};
 static std::atomic<float> g_widescreenApplied{0.0f};
 static std::atomic<bool> g_widescreenQueued{false};
+// LOCAL PATCH (netplay resync / join, 2026-12-05): they travel with a netplay save state (runtime/ps2_netstate.h). Test
+// R0: the loading copy still had the title's screen, so co-op narrow views widened the other screen.
+PS2X_NETSTATE(g_widescreenScreen);
+PS2X_NETSTATE(g_widescreenGp);
+PS2X_NETSTATE(g_widescreenApplied);
+PS2X_NETSTATE(g_widescreenQueued);
 
 // LOCAL PATCH (field of view): the main camera's screen, the one AdjustDisplayGameAspect widens (0 = not seen yet).
 uint32_t ps2xWidescreenMainScreen()
@@ -905,6 +1074,7 @@ static void ps2xMessageToast(const std::string &text, bool good)
 static bool g_shortcutsShown = false;
 static double g_shortcutsChanged = -100.0;
 extern std::atomic<bool> g_ps2MouseLookActive; // Pad.cpp
+extern std::string ps2xNetRoomCode(bool *joined); // ps2_netplay_game.cpp (online: the room code while hosting)
 
 static void ps2xDrawShortcuts()
 {
@@ -926,7 +1096,7 @@ static void ps2xDrawShortcuts()
         const char *title;
         std::vector<Row> rows;
     };
-    const std::vector<Group> groups = {
+    std::vector<Group> groups = {
         {"GAME", {{"F1", "Menu (pauses the game)", -1}, {"Select+Start", "Menu on the controller", -1},
                   {"Ctrl+F1", "Save state", -1}, {"Ctrl+F2", "Load state", -1}, {"Ctrl+1/2/3", "Pick state slot", -1},
                   {"Ctrl+R x2", "Restart the game", -1}, {"F11", "Window / full screen", -1}}},
@@ -945,6 +1115,30 @@ static void ps2xDrawShortcuts()
         {"SCARF", {{"Shift+F8", "Remove scarf", on("game", "hide_scarf")},
                    {"Shift+F9", "Scarf body collision", on("game", "scarf_collision")}}},
     };
+    // (2026-12-02) hosting online: what the host's keys do to player 2 (reference/online_control_design.md)
+    static std::string s_roomRow; // (2026-12-03) the room code here too
+    s_roomRow = ps2xNetRoomCode(nullptr);
+    if (ps2x::settings::get("online", "mode") == "host")
+        groups.push_back({"ONLINE (YOU ARE THE HOST)", {{"Room code", s_roomRow.empty() ? "(getting one...)" : s_roomRow.c_str(), -1},
+                                                         {"F1", "Pauses for both players", -1},
+                                                         {"Ctrl+F2", "Load state: moves both", -1},
+                                                         {"Start", "Menus and stages: yours", -1}}});
+    // (2026-12-05) online: the control scheme and its shortcut
+    static std::string s_controlsRow;
+    if (ps2xLockstepActive())
+    {
+        const std::string c = ps2x::settings::get("online", "controls");
+        s_controlsRow = std::string("Controls: ") + (c == "keyboard" ? "keyboard & mouse" : c == "controller" ? "controller" : "any device");
+        groups.push_back({"ONLINE", {{"Shift+F3", s_controlsRow.c_str(), -1},
+                                     {"Shift+F2", "Online info (bottom left)", ps2x::settings::get("online", "stats") != "off" ? 1 : 0}}});
+    }
+    // LOCAL PATCH (co-op): player 2's fixed keyboard layout (Keyboard 2, ps2_pad.cpp readState), while co-op is on.
+    // (not online: each PC has one player there, 2026-12-09)
+    if (ps2x::settings::getBool("coop", "enabled") && ps2x::settings::get("online", "mode") != "host" && !ps2xLockstepActive())
+        groups.push_back({"CO-OP: KEYBOARD 2", {{"Arrows", "Move", -1}, {"Num 4", "Sword", -1}, {"Num 8", "Shuriken", -1},
+                                                {"Num 6", "Jump", -1}, {"Num 2", "Dash", -1}, {"Num 0", "Ninjutsu", -1},
+                                                {"Num 5", "Lock-on", -1}, {"Num .", "Camera reset", -1},
+                                                {"Num Enter", "Start", -1}}});
     const int size = std::max(14, GetScreenHeight() / 64);
     const int line = size * 3 / 2, pad = size, margin = 16;
     const int keyW = ps2xUiTextWidth("Select+Start", size) + size;
@@ -980,6 +1174,154 @@ static void ps2xDrawShortcuts()
             y += line;
         }
     }
+}
+
+// LOCAL PATCH (2026-12-03, online co-op, user: "the code should be in the bottom left of the game always, simple and easy to
+// always see, permanent"): while this game hosts, the room code stays in the bottom-left corner, with whether player 2 is in.
+// (2026-12-03, user: "statistics in the bottom left: the room, the session, the code, how long it has been running, in
+// small text") three small lines on a faint backing, always there while online.
+// LOCAL PATCH (2026-12-04, netplay lockstep, user: "packet loss counter should also be shown in bottom left"): the
+// connection panel. Four small lines: who / how long, ping + jitter + packet loss both ways, input delay + waits + frame
+// advantage, and the sync check (memory checksum compared every second). Colours: green good, yellow fair, red bad.
+// full = false (Shift+F2, [online] stats = off): only what needs the player's attention (waiting, paused, left, out of
+// sync, not connected); nothing at all while all is well.
+static void ps2xDrawLockstepPanel(const LsStats &st, bool full)
+{
+    auto clockText = [](double seconds) {
+        const long s = static_cast<long>(seconds);
+        char b[32];
+        if (s >= 3600)
+            std::snprintf(b, sizeof(b), "%ld:%02ld:%02ld", s / 3600, (s / 60) % 60, s % 60);
+        else
+            std::snprintf(b, sizeof(b), "%ld:%02ld", s / 60, s % 60);
+        return std::string(b);
+    };
+    const Color good{60, 255, 110, 255}, fair{255, 214, 92, 255}, bad{255, 80, 80, 255}, grey{170, 170, 180, 255};
+    std::vector<std::pair<std::string, Color>> lines;
+    char b[192];
+    std::snprintf(b, sizeof(b), "ONLINE%s%s  %s  -  %s", st.room.empty() ? "" : "  room ", st.room.c_str(),
+                  st.host ? "host (player 1)" : "guest (player 2)",
+                  st.peerGone ? "on your own now"
+                  : st.rejoining ? "player 2 is joining..."
+                  : st.joining ? "joining the host's game..."
+                  : st.connected ? ("together " + clockText(st.connectedSeconds)).c_str()
+                               : (st.host && !st.room.empty() ? "waiting for player 2 - give them the room code" : st.state));
+    if (full || !st.connected)
+        lines.push_back({b, st.connected ? Color{235, 235, 240, 255} : fair});
+    if (st.connected && full)
+    {
+        const double loss = std::max(st.lossInPct, st.lossOutPct);
+        std::snprintf(b, sizeof(b), "ping %.0f ms  jitter %.0f ms  -  packet loss %.1f%% in / %.1f%% out%s%s", st.rttMs, st.jitterMs,
+                      st.lossInPct, st.lossOutPct, st.path.empty() ? "" : "  -  ", st.path.c_str());
+        lines.push_back({b, (st.rttMs > 120.0 || loss > 5.0) ? bad : (st.rttMs > 60.0 || loss > 1.0) ? fair : good});
+        std::snprintf(b, sizeof(b), "input delay %d frame%s%s  -  waits %llu (%llu ms)  -  ahead %+.1f", st.delay,
+                      st.delay == 1 ? "" : "s", st.autoDelay ? " (auto)" : "", static_cast<unsigned long long>(st.waits),
+                      static_cast<unsigned long long>(st.waitMs), st.advFrames);
+        lines.push_back({b, st.waits > 3u ? fair : grey});
+        // (2026-12-05, user: "no way to pause and quit") how to get out, always shown while online
+        lines.push_back({st.host ? "F1 or Tab+Enter: pause menu (End Online Session)  -  Shift+F3: controls"
+                                 : "F1 or Tab+Enter: pause menu (Leave Online Session)  -  Shift+F3: controls",
+                         grey});
+    }
+    if (st.peerGone)
+    {
+        if (st.host && !st.room.empty())
+            std::snprintf(b, sizeof(b), "Player 2 left - playing on alone (they can join again: room %s)", st.room.c_str());
+        else
+            std::snprintf(b, sizeof(b), "%s", st.host ? "Player 2 left - playing on alone" : "The host left - the session has ended");
+        lines.push_back({b, bad});
+    }
+    else if (st.rejoining)
+        lines.push_back({"Player 2 is joining - their game is starting", fair});
+    else if (st.peerPaused)
+        lines.push_back({st.host ? "Player 2 paused the game" : "The host paused the game", fair});
+    else if (st.waitingNowMs >= 300u)
+    {
+        std::snprintf(b, sizeof(b), "Waiting for the other player...  %.1f s", st.waitingNowMs / 1000.0);
+        lines.push_back({b, fair});
+    }
+    if (st.resyncing)
+    {
+        std::snprintf(b, sizeof(b), "Re-syncing with the other player...  %d%%", st.resyncPct);
+        lines.push_back({b, fair});
+    }
+    else if (st.desyncsNow)
+        std::snprintf(b, sizeof(b), "OUT OF SYNC - repairing  (%llu of %llu checks)", static_cast<unsigned long long>(st.desyncs),
+                      static_cast<unsigned long long>(st.desyncs + st.checksOk));
+    else if (st.resyncs)
+        std::snprintf(b, sizeof(b), "in sync  (%llu checks, re-synced %llu time%s)", static_cast<unsigned long long>(st.checksOk),
+                      static_cast<unsigned long long>(st.resyncs), st.resyncs == 1 ? "" : "s");
+    else
+        std::snprintf(b, sizeof(b), "in sync  (%llu checks)", static_cast<unsigned long long>(st.checksOk));
+    if (!st.resyncing && (full || st.desyncsNow))
+        lines.push_back({b, st.desyncsNow ? bad : good});
+    if (lines.empty())
+        return;
+    const int size = std::max(13, GetScreenHeight() / 70);
+    const int line = size + size / 3, pad = size / 2, margin = std::max(8, size / 2);
+    int w = 0;
+    for (const auto &l : lines)
+        w = std::max(w, ps2xUiTextWidth(l.first.c_str(), size));
+    w += pad * 2;
+    const int h = pad * 2 + line * static_cast<int>(lines.size()) - (line - size);
+    const int x = margin, y = GetScreenHeight() - margin - h;
+    DrawRectangle(x, y, w, h, Color{0, 0, 0, 140});
+    for (size_t i = 0; i < lines.size(); ++i)
+        ps2xUiText(lines[i].first.c_str(), x + pad, y + pad + line * static_cast<int>(i), size, lines[i].second);
+}
+
+static void ps2xDrawRoomCode()
+{
+    {
+        static uint64_t s_version = ~0ull;
+        static bool s_show = true;
+        if (const uint64_t v = ps2x::settings::version(); v != s_version)
+        {
+            s_version = v;
+            s_show = ps2x::settings::get("online", "stats") != "off";
+        }
+        LsStats st;
+        if (ps2xLockstepStats(st))
+        {
+            ps2xDrawLockstepPanel(st, s_show);
+            return;
+        }
+    }
+    NetSessionInfo info;
+    if (!ps2xNetSessionInfo(info) || ps2x::settings::get("online", "stats") == "off")
+        return;
+    auto clockText = [](double seconds) {
+        const long s = static_cast<long>(seconds);
+        char b[32];
+        if (s >= 3600)
+            std::snprintf(b, sizeof(b), "%ld:%02ld:%02ld", s / 3600, (s / 60) % 60, s % 60);
+        else
+            std::snprintf(b, sizeof(b), "%ld:%02ld", s / 60, s % 60);
+        return std::string(b);
+    };
+    std::vector<std::pair<std::string, Color>> lines;
+    lines.push_back({"ONLINE  room " + info.room + "  -  session " + clockText(info.sessionSeconds), Color{235, 235, 240, 255}});
+    if (info.joined)
+    {
+        char ping[96];
+        std::snprintf(ping, sizeof(ping), "ping %.0f ms  -  %s", info.pingMs, info.path.empty() ? "connecting" : info.path.c_str());
+        lines.push_back({"Player 2: " + (info.peer.empty() ? std::string("joined") : info.peer) + "  -  together " +
+                             clockText(info.joinedSeconds), Color{60, 255, 110, 255}});
+        lines.push_back({ping, Color{170, 170, 180, 255}});
+    }
+    else
+        lines.push_back({"Waiting for player 2 - give them the room code", Color{255, 214, 92, 255}});
+    const int size = std::max(13, GetScreenHeight() / 70);
+    const int line = size + size / 3, pad = size / 2, margin = std::max(8, size / 2);
+    int w = 0;
+    for (const auto &l : lines)
+        w = std::max(w, ps2xUiTextWidth(l.first.c_str(), size));
+    w += pad * 2;
+    const int h = pad * 2 + line * static_cast<int>(lines.size()) - (line - size);
+    const int x = margin, y = GetScreenHeight() - margin - h;
+    DrawRectangle(x, y, w, h, Color{0, 0, 0, 140});
+    for (size_t i = 0; i < lines.size(); ++i)
+        ps2xUiText(lines[i].first.c_str(), x + pad, y + pad + line * static_cast<int>(i), size, lines[i].second);
 }
 
 static void ps2xDrawHotkeyToast()
@@ -1119,7 +1461,9 @@ static void PerfWriteRow(double seconds, uint64_t tick, double presentFps, doubl
         const std::time_t t = std::time(nullptr);
         char stamp[32];
         std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", std::localtime(&t));
-        const std::string path = std::string("captures/perf_") + stamp + ".csv";
+        // (netplay lockstep: two games may start in the same second on one PC - the role keeps their files apart)
+        const int lsPort = ps2xLockstepLocalPort();
+        const std::string path = std::string("captures/perf_") + stamp + (lsPort == 0 ? "_host" : lsPort == 1 ? "_guest" : "") + ".csv";
         p.file = std::fopen(path.c_str(), "w");
         if (p.file)
         {
@@ -1447,11 +1791,12 @@ static void UpdateStatsTitle(uint64_t currentTick)
     }
     if (stats.empty())
         stats = "FPS " + std::to_string(static_cast<int>(s_lastSecondGameFps + 0.5));
-    std::snprintf(title, sizeof(title), "Shinobi (PS2 Recomp) [%s]%s | %s", rendererTag,
-                  s_scriptedPad ? " [SCRIPTED PAD - your controller is ignored]" : "", stats.c_str());
+    extern std::string ps2xNetTitleTag(); // LOCAL PATCH (online co-op): the room code / connection state
+    std::snprintf(title, sizeof(title), "Shinobi (PS2 Recomp) [%s]%s | %s%s", rendererTag,
+                  s_scriptedPad ? " [SCRIPTED PAD - your controller is ignored]" : "", stats.c_str(), ps2xNetTitleTag().c_str());
     SetWindowTitle(title);
     PerfWriteRow(seconds, currentTick, s_presents / seconds, static_cast<double>(games - s_lastGameFrames) / seconds, rendererTag);
-    if (std::getenv("PS2X_STATS_LOG"))
+    if (ps2xEnvOn_PS2X_STATS_LOG())
     {
         std::fprintf(stderr, "[stats] stage=%d %s\n", g_ps2StageDetected.load(std::memory_order_relaxed) ? 1 : 0, title);
         // Where the second went: how long the game's CPU waited for the VIF1 thread, and how long that thread sat idle.
@@ -2031,6 +2376,7 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         s_width = width;
         s_height = height;
         DumpPresentedFrame(currentTick, pixels, width, height, width * 4u, 0u);
+        { extern void ps2xNetFrame(); ps2xNetFrame(); extern void ps2xNetVideoFrame(const uint8_t *, uint32_t, uint32_t); ps2xNetVideoFrame(pixels, width, height); } // LOCAL PATCH (online co-op: player 2's picture to the guest)
         NoteBlackBottom(pixels, width, height); // LOCAL PATCH: issue #8, the picture centred
         NoteMovieBars(pixels, width, height);   // LOCAL PATCH: IMAX mode for movies
     }
@@ -2090,7 +2436,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         // Only this window thread waits here, not the game's CPU (the recorder counts it as other_wait_ms). Skipping the wait
         // for the PCSX2 path (tried once) let frames reach the window out of step with the vblanks and the picture flickered,
         // so it stays; PS2X_NO_VIF1_SYNC_ON_PRESENT=1 still removes it for experiments.
-        if (!std::getenv("PS2X_NO_VIF1_SYNC_ON_PRESENT"))
+        if (!ps2xEnvOn_PS2X_NO_VIF1_SYNC_ON_PRESENT())
             rt->memory().syncVif1For(0xFFFF0030u);
         rt->gs().latchPresentationOnDisplaySwap();
         if (!rt->gs().isPresentationSwapDriven(currentTick))
@@ -2214,7 +2560,9 @@ PS2Runtime::PS2Runtime()
         // order of events are unchanged. PS2X_IOP_DEFER=0 restores the old behaviour.
         const char *defer = std::getenv("PS2X_IOP_DEFER");
         if (!(defer && defer[0] == '0'))
-            m_iopSubsystem->setDeferral(2048u, 1500000u, 147456u);
+            // LOCAL PATCH (netplay T6): no host-time budget in netplay mode - deferred IOP work lands in game memory at
+            // a different moment on each PC. Same batches, never deferred.
+            m_iopSubsystem->setDeferral(2048u, ps2x::deterministic() ? UINT64_MAX : 1500000u, 147456u);
     }
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
@@ -2468,7 +2816,10 @@ bool PS2Runtime::syncCoreSubsystems()
         });
     m_memory.setVif1IdleHook([this]()
                              {
-                                 if (m_eeScheduler)
+                                 // LOCAL PATCH (netplay T1): in netplay mode the finished transfers are taken at fixed points
+                                 // only (vblank start / end, and wherever the game itself waits for VIF1), never when this
+                                 // PC's VIF1 thread happens to go idle.
+                                 if (m_eeScheduler && !ps2x::deterministic())
                                      m_eeScheduler->postEvent(EeEvent{EeEventType::Dmac, 1u, 0u}); });
     // While guest code waits for the VIF1 thread, pull the EE clock to host time as a
     // checkpoint would, so the IOP runs during the wait instead of in one burst after it.
@@ -2479,6 +2830,18 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_eeScheduler->syncCyclesToHostTime(); });
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
+                                     // (netplay: the other player's view, not shown here) LOCAL PATCH (2026-12-05, user: parts
+                                     // of the level black on the laptop past fire gates): its programs run in full, only their
+                                     // GS output is dropped. Skipping them left the next programs (this PC's view) with the
+                                     // registers / VU memory of an older run (the game sets some once, e.g. per area).
+                                     // PS2X_NET_HIDDEN_VU=skip: the old skip.
+                                     const bool hidden = ps2xVif1HiddenView();
+                                     if (hidden && ps2xNetHiddenVuSkip())
+                                     {
+                                         m_memory.noteVu1RunStop(0u);
+                                         return;
+                                     }
+                                     m_vu1.setDiscardGif(hidden);
                                      const uint32_t fbrst = m_memory.vu1RunFbrst();
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
@@ -2490,6 +2853,13 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setVu1RunQueue(m_vu1.runQueue());
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
+                                     const bool hidden = ps2xVif1HiddenView(); // (see the MSCAL callback)
+                                     if (hidden && ps2xNetHiddenVuSkip())
+                                     {
+                                         m_memory.noteVu1RunStop(0u);
+                                         return;
+                                     }
+                                     m_vu1.setDiscardGif(hidden);
                                      const uint32_t fbrst = m_memory.vu1RunFbrst();
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
@@ -2531,7 +2901,7 @@ bool PS2Runtime::initialize(const char *title)
         // LOCAL PATCH: the window loop runs with monitor vsync instead of raylib's 60 fps software timer, which was out of
         // phase with the game's 60 Hz ticks and delivered frames 8 ms / 25 ms apart. A fast loop notices each new frame
         // within one refresh (about 3 ms on a 359 Hz monitor). PS2X_HOST_FPS60=1 restores the old timer.
-        const bool legacyHostTimer = std::getenv("PS2X_HOST_FPS60") != nullptr;
+        const bool legacyHostTimer = ps2xEnvOn_PS2X_HOST_FPS60();
         SetConfigFlags(legacyHostTimer ? FLAG_WINDOW_RESIZABLE : (FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         // LOCAL PATCH: raylib closes the window when Escape is pressed. Escape is Circle (cancel / back) in the default key
@@ -5002,7 +5372,7 @@ void PS2Runtime::run()
             }
             const int monitorHz = GetMonitorRefreshRate(GetCurrentMonitor());
             int cap = 480;
-            if (std::getenv("PS2X_HOST_FPS60"))
+            if (ps2xEnvOn_PS2X_HOST_FPS60())
                 cap = 60;
             else if (s_fg)
             {
@@ -5092,6 +5462,47 @@ void PS2Runtime::run()
             dstWidth,
             dstHeight};
         presentation.drawFrame(shownTex, srcRect, dstRect);
+        // LOCAL PATCH (HD movies, GitHub #31, ps2_fmv_replace.cpp): a replacement video's picture over the movie's own
+        // rows (the rows NoteMovieBars found; a full-screen movie covers the whole picture). The game's subtitles,
+        // drawn under the movie, stay visible (and are laid over it below in IMAX mode).
+        {
+            static Texture2D s_hdMovieTex{};
+            const uint8_t *hdPixels = nullptr;
+            uint32_t hdWidth = 0u, hdHeight = 0u;
+            bool hdFresh = false;
+            uint32_t movieW = 0u, movieH = 0u;
+            const bool playing = ps2xMoviePlaying(movieW, movieH);
+            const float regionTop = g_ps2MovieCutTop.load(std::memory_order_relaxed);
+            const float regionBottom = g_ps2MovieCutBottom.load(std::memory_order_relaxed);
+            const bool fullScreenMovie = movieH >= 430u;
+            if (playing && (fullScreenMovie || regionTop + regionBottom > 0.0f) &&
+                ps2x::fmv::current(hdPixels, hdWidth, hdHeight, hdFresh) && hdPixels && srcRect.width > 0.0f &&
+                srcRect.height > 0.0f)
+            {
+                if (s_hdMovieTex.id == 0 || s_hdMovieTex.width != static_cast<int>(hdWidth) ||
+                    s_hdMovieTex.height != static_cast<int>(hdHeight))
+                {
+                    if (s_hdMovieTex.id != 0)
+                        UnloadTexture(s_hdMovieTex);
+                    Image blank = GenImageColor(static_cast<int>(hdWidth), static_cast<int>(hdHeight), BLACK);
+                    s_hdMovieTex = LoadTextureFromImage(blank);
+                    UnloadImage(blank);
+                    SetTextureFilter(s_hdMovieTex, TEXTURE_FILTER_BILINEAR);
+                    hdFresh = true;
+                }
+                if (hdFresh)
+                    UpdateTexture(s_hdMovieTex, hdPixels);
+                const float top = fullScreenMovie ? 0.0f : regionTop;
+                const float bottom = fullScreenMovie ? 0.0f : regionBottom;
+                // the movie's rows and the picture's whole width, in the source picture, then on screen
+                const float y0 = srcHeight * top, y1 = srcHeight * (1.0f - bottom);
+                const float sx = dstRect.width / srcRect.width, sy = dstRect.height / srcRect.height;
+                const Rectangle movieDst{dstRect.x + (0.0f - srcRect.x) * sx, dstRect.y + (y0 - srcRect.y) * sy,
+                                         srcWidth * sx, (y1 - y0) * sy};
+                DrawTexturePro(s_hdMovieTex, Rectangle{0.0f, 0.0f, static_cast<float>(hdWidth), static_cast<float>(hdHeight)},
+                               movieDst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            }
+        }
         // LOCAL PATCH (IMAX mode for movies): the subtitles, drawn under the movie by the game, laid over the movie's
         // bottom at the movie's scale: a light shade behind them, then the strip with "the brighter wins" (GL_MAX), so
         // the white letters show and the strip's black lets the movie through.
@@ -5106,6 +5517,7 @@ void PS2Runtime::run()
             EndBlendMode();
         }
         presentation.drawFps(dstRect);
+        ps2xDrawRoomCode();
         ps2xDrawShortcuts();
         ps2xDrawHotkeyToast();
         if (ps2x::ingame::isOpen()) // the game dimmed behind the in-game menu
@@ -5184,7 +5596,19 @@ void PS2Runtime::run()
         // maximise / resize work. Not saved to the file unless the F1 menu saves. Alt+Enter never reaches the game as Start
         // (ps2_pad.cpp).
         // LOCAL PATCH: F3 switches the close-up camera (eases in / out, ps2_close_camera.cpp; saved).
-        if (IsKeyPressed(KEY_F3))
+        // LOCAL PATCH (online, user 2026-12-05): Shift+F3 cycles the online control scheme ([online] controls, saved):
+        // any device -> keyboard & mouse -> controller (ps2_coop.cpp ps2xOnlineControlsMask).
+        if (IsKeyPressed(KEY_F3) && (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)))
+        {
+            const std::string now = ps2x::settings::get("online", "controls");
+            const char *next = now == "keyboard" ? "controller" : now == "controller" ? "any" : "keyboard";
+            ps2x::settings::set("online", "controls", next);
+            ps2x::settings::save();
+            ps2xMessageToast(std::string("Online controls: ") + (next[0] == 'k' ? "keyboard & mouse" : next[0] == 'c' ? "controller" : "any device"), true);
+        }
+        else if (IsKeyPressed(KEY_F3) && ps2xLockstepActive())
+            ps2xMessageToast("Mods are set by the host for the whole online session", false);
+        else if (IsKeyPressed(KEY_F3))
         {
             const bool on = !ps2x::settings::getBool("game", "close_camera");
             ps2x::settings::set("game", "close_camera", on ? "true" : "false");
@@ -5215,6 +5639,11 @@ void PS2Runtime::run()
             const bool shiftKey = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
             const bool ctrlKey = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
             auto flip = [](const char *key, const char *label, bool shownAsHidden = false) {
+                if (ps2xLockstepActive()) // (online: the host's mods, the same on both PCs)
+                {
+                    ps2xMessageToast("Mods are set by the host for the whole online session", false);
+                    return;
+                }
                 const bool on = !ps2x::settings::getBool("game", key);
                 ps2x::settings::set("game", key, on ? "true" : "false");
                 ps2x::settings::save();
@@ -5279,6 +5708,12 @@ void PS2Runtime::run()
                 ps2x::savestate::requestSave(ps2x::savestate::currentSlot());
             if (shiftSS && IsKeyPressed(KEY_F2))
                 ps2x::savestate::requestLoad(ps2x::savestate::currentSlot());
+            {
+                extern std::string ps2xNetTakeToast(); // LOCAL PATCH (online co-op: room ready, player 2 joined / left)
+                const std::string online = ps2xNetTakeToast();
+                if (!online.empty())
+                    ps2xMessageToast(online, online.find("Lost") == std::string::npos && online.find("left") == std::string::npos);
+            }
             const std::string status = ps2x::savestate::takeStatus();
             if (!status.empty())
                 ps2xMessageToast(status.substr(0, status.find(" (") == std::string::npos ? status.size() : status.find(" (")),
@@ -5309,6 +5744,18 @@ void PS2Runtime::run()
             }
         }
         // LOCAL PATCH: F2 shows / hides the performance overlay at any time (saved, so it stays as left).
+        // LOCAL PATCH (2026-12-09, user): Shift+F2 hides / shows the online info in the bottom left ([online] stats, saved);
+        // hidden, only problems still show (waiting, paused, a player left, out of sync).
+        if (IsKeyPressed(KEY_F2) && (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) && !IsKeyDown(KEY_LEFT_CONTROL) &&
+            !IsKeyDown(KEY_RIGHT_CONTROL))
+        {
+            const bool on = ps2x::settings::get("online", "stats") == "off";
+            ps2x::settings::set("online", "stats", on ? "on" : "off");
+            ps2x::settings::save();
+            extern void ps2xLockstepKeepOwnSetting(const char *, const char *, const std::string &); // (guest: its own file too)
+            ps2xLockstepKeepOwnSetting("online", "stats", on ? "on" : "off");
+            ps2xHotkeyToast("Online info", on);
+        }
         if (IsKeyPressed(KEY_F2) && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT) && !IsKeyDown(KEY_LEFT_CONTROL) &&
             !IsKeyDown(KEY_RIGHT_CONTROL))
         {
@@ -5342,6 +5789,9 @@ void PS2Runtime::run()
                 if (IsGamepadAvailable(pad))
                     combo = (IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_LEFT)) ||
                             (IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_LEFT) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT));
+            // (2026-12-05) the keyboard's Select+Start, Tab+Enter, opens it too (a laptop's F1 often needs Fn)
+            if (!combo)
+                combo = (IsKeyDown(KEY_TAB) && IsKeyPressed(KEY_ENTER)) || (IsKeyPressed(KEY_TAB) && IsKeyDown(KEY_ENTER));
             const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
             if (IsKeyPressed(KEY_F1) && !shift && !IsKeyDown(KEY_LEFT_CONTROL) && !IsKeyDown(KEY_RIGHT_CONTROL))
             {
@@ -5352,6 +5802,43 @@ void PS2Runtime::run()
             }
             else if (combo && !ps2x::ingame::isOpen())
                 ps2x::ingame::open(hwnd);
+            // (test hook, 2026-12-03) PS2X_TEST_MENU_AT=<open at s>,<close at s>: the F1 menu opens and closes by itself
+            // (online test: player 2's "PAUSED" banner)
+            {
+                static double s_openAt = -1.0, s_closeAt = -1.0;
+                static bool s_read = false;
+                if (!s_read)
+                {
+                    s_read = true;
+                    if (const char *e = std::getenv("PS2X_TEST_MENU_AT"))
+                        std::sscanf(e, "%lf,%lf", &s_openAt, &s_closeAt);
+                }
+                if (s_openAt >= 0.0 && GetTime() >= s_openAt)
+                {
+                    s_openAt = -1.0;
+                    std::fprintf(stderr, "[test] F1 menu opened by PS2X_TEST_MENU_AT\n");
+                    ps2x::ingame::open(hwnd);
+                }
+                if (s_closeAt >= 0.0 && GetTime() >= s_closeAt && ps2x::ingame::isOpen())
+                {
+                    s_closeAt = -1.0;
+                    std::fprintf(stderr, "[test] F1 menu closed by PS2X_TEST_MENU_AT\n");
+                    ps2x::ingame::close();
+                }
+                // (test hook, 2026-12-03) PS2X_TEST_RESTART_AT=<s>: Ctrl+R twice at that time (cleared first, so the
+                // restarted game does not restart again)
+                static double s_restartAt = []() {
+                    const char *e = std::getenv("PS2X_TEST_RESTART_AT");
+                    return (e && *e) ? std::atof(e) : -1.0;
+                }();
+                if (s_restartAt >= 0.0 && GetTime() >= s_restartAt)
+                {
+                    s_restartAt = -1.0;
+                    _putenv_s("PS2X_TEST_RESTART_AT", "");
+                    std::fprintf(stderr, "[test] restart by PS2X_TEST_RESTART_AT\n");
+                    g_ps2HotkeyRestart.store(true, std::memory_order_relaxed);
+                }
+            }
             // (F4 used to open the game manual here; it is frame generation now. The manual is in the launcher and the
             // F1 menu.)
             // LOCAL PATCH: mouse camera. While the window has the focus and the F1 menu is shut, the pointer is captured and
@@ -5370,6 +5857,8 @@ void PS2Runtime::run()
                 const bool enabled = s_override >= 0 ? s_override != 0 : ps2x::settings::get("input", "mouse_look") != "off";
                 // Test hook: PS2X_TEST_MOUSE_DX=<pixels a frame> moves a pretend mouse sideways (background tests).
                 static const float s_testDx = std::getenv("PS2X_TEST_MOUSE_DX") ? static_cast<float>(std::atof(std::getenv("PS2X_TEST_MOUSE_DX"))) : 0.0f;
+                // LOCAL PATCH (netplay I2): in netplay mode the mouse reaches the camera only through the frame's input
+                // (ps2xMouseAimLatch / Deliver; a mouse nudge outside it split two replays at 8.8 minutes).
                 const bool want = enabled && (IsWindowFocused() || s_testDx != 0.0f) && !ps2x::ingame::isOpen();
                 if (want != s_captured)
                 {
@@ -5424,6 +5913,8 @@ void PS2Runtime::run()
                         s_y = std::fabs(s_fy) < 0.02f ? 0.0f : s_fy;
                     }
                 }
+                if (ps2x::deterministic())
+                    s_x = s_y = 0.0f; // netplay I2: the host-time fallback push would bypass the frame input
                 g_ps2MouseStickX.store(s_x, std::memory_order_relaxed);
                 g_ps2MouseStickY.store(s_y, std::memory_order_relaxed);
                 g_ps2MouseLookActive.store(s_captured, std::memory_order_relaxed);
@@ -5613,6 +6104,16 @@ void PS2Runtime::run()
             ps2x::ingame::Request request = ps2x::ingame::takeRequest();
             if (g_ps2HotkeyRestart.exchange(false, std::memory_order_relaxed)) // Ctrl+R twice (above)
                 request = ps2x::ingame::Request::Restart;
+            // LOCAL PATCH (netplay, 2026-12-04): no restart in online play (one PC alone would leave the other behind)
+            if (request == ps2x::ingame::Request::Restart && ps2xLockstepActive())
+            {
+                extern void ps2xNetToast(const std::string &text);
+                ps2xNetToast("Restart is off in online play: quit to leave the session");
+                ps2x::ingame::close();
+                if (m_eeScheduler)
+                    m_eeScheduler->setPaused(false);
+                request = ps2x::ingame::Request::None;
+            }
             // LOCAL PATCH (save states): Save State / Load State in the pause menu close it; the game thread does the rest.
             if (request == ps2x::ingame::Request::SaveState || request == ps2x::ingame::Request::LoadState)
             {
@@ -5626,7 +6127,11 @@ void PS2Runtime::run()
                 request = ps2x::ingame::Request::None;
             }
             if (request == ps2x::ingame::Request::Restart)
+            {
+                extern void ps2xNetKeepRoomForRestart(); // (online: the same room after the restart)
+                ps2xNetKeepRoomForRestart();
                 ps2x::ingame::relaunchGame();
+            }
             if (request != ps2x::ingame::Request::None)
             {
                 ps2x::ingame::close();
@@ -5638,6 +6143,29 @@ void PS2Runtime::run()
             }
         }
 
+        // LOCAL PATCH (online, user 2026-12-05: "i close my game on PC and laptop version is still open although pc is host"):
+        // the guest's game cannot go on without the host's (the host's game is the session), so when the host has gone
+        // (it quit: BYE, or 5 s of silence) the guest is told and its game closes after 5 s, back to the launcher's room.
+        {
+            extern bool ps2xLockstepPeerGone();
+            static double s_hostGoneAt = -1.0;
+            if (ps2xLockstepLocalPort() == 1 && ps2xLockstepPeerGone())
+            {
+                if (s_hostGoneAt < 0.0)
+                {
+                    s_hostGoneAt = GetTime();
+                    std::fprintf(stderr, "[lockstep] the host ended the session: closing in 5 s\n");
+                    ps2xMessageToast("The host ended the session - back to the lobby in 5 s", false);
+                }
+                else if (GetTime() - s_hostGoneAt > 5.0)
+                {
+                    requestStop();
+                    break;
+                }
+            }
+            else
+                s_hostGoneAt = -1.0;
+        }
         if (WindowShouldClose())
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
@@ -5646,6 +6174,12 @@ void PS2Runtime::run()
         }
     }
 
+    // LOCAL PATCH (online co-op): the guest is told at once that the host's game closed (BYE), instead of finding out
+    // from 10 s of silence
+    {
+        extern void ps2xNetShutdown();
+        ps2xNetShutdown();
+    }
     requestStop();
     if (gameThread.joinable())
     {

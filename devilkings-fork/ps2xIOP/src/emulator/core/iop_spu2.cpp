@@ -845,7 +845,9 @@ namespace ps2x::iop::detail
         static const size_t kPrefillFrames = []() -> size_t
         {
             const char *value = std::getenv("PS2X_AUDIO_PREFILL_MS");
-            const int ms = value ? std::atoi(value) : 60;
+            // (online: 90 ms - a little more cushion for the waits on the other player, see the rate control below)
+            const char *net = std::getenv("PS2X_NETPLAY");
+            const int ms = value ? std::atoi(value) : (net && net[0] == '1') ? 90 : 60;
             return ms <= 0 ? 0u : static_cast<size_t>(std::min(ms, 200)) * 48u;
         }();
         constexpr size_t kFadeFrames = 96; // 2 ms
@@ -880,9 +882,25 @@ namespace ps2x::iop::detail
             // had to be thrown away because the ring stayed full, and every dropped sample is a click, the static in the
             // sound). So the host reads slightly faster or slower than 48 kHz, by linear interpolation, to hold the ring at about
             // 100 ms: at most 1% (17 cents), normally a few tenths of a percent, which cannot be heard as pitch.
-            const double target = std::max(static_cast<double>(kPrefillFrames) * 1.6, 4800.0);
+            static const bool s_net = []() { const char *e = std::getenv("PS2X_NETPLAY"); return e && e[0] == '1'; }();
+            // (2026-12-05 sound lag) online the target was 90 ms x 1.6 = 144 ms; 105 ms keeps the cushion, less delay
+            const double target = s_net ? std::max(static_cast<double>(kPrefillFrames) * 1.17, 4800.0)
+                                        : std::max(static_cast<double>(kPrefillFrames) * 1.6, 4800.0);
             const double error = (static_cast<double>(m_outputCount) - target) / target;
-            const double ratio = 1.0 + std::clamp(error * 0.02, -0.01, 0.01);
+            // (2026-12-05, user online: "laptop sound is bad") online play runs at the slower PC's pace (53-58 game fps
+            // seen), so the mixer makes up to ~10% less sound than the card plays: at 1% the ring ran dry and the gaps
+            // crackled. In online play (PS2X_NETPLAY=1) the game makes sound only as fast as it runs: every wait for the
+            // other player's input, every "ahead: slow down" nudge and every slow frame is sound that never comes (tests:
+            // 1-11% silence per 10 s at 1%). So online the reading slows with how empty the ring is: a few percent in
+            // normal play (not heard), down to 80% only while it is nearly dry (a short dip in pitch instead of a gap).
+            // (2026-12-05, "sound lag") the mixer can make more than 1% too much: logs showed the ring pinned at its 250 ms
+            // limit with 2-8% of all samples thrown away one at a time by pushOutput (8% in split screen / online, 1-2% in
+            // one-player) - a quarter-second delay plus crackle. Dropping single samples already played the excess faster;
+            // reading faster here does the same smoothly, so above the target the reading speeds up as far as needed (up to
+            // 12%), which holds the ring near the target instead of at 250 ms.
+            const double up = error <= 0.0 ? 0.0 : std::min(0.12, std::max(error * 0.02, error * 0.5 - 0.02));
+            const double down = s_net ? std::clamp(error * 0.25, -0.20, 0.0) : std::clamp(error * 0.02, -0.01, 0.0);
+            const double ratio = 1.0 + (error > 0.0 ? up : down);
             while (count < frames)
             {
                 const size_t index = static_cast<size_t>(m_resamplePos);

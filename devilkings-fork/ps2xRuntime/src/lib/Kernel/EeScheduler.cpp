@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_netplay_mode.h"
 #include "runtime/gs/gs_pgs.h"
 #include <atomic>
 #include <string>
@@ -28,6 +29,8 @@ extern std::atomic<long long> g_ps2CaptureTraceTick; // gs_frontend.cpp (F9 capt
 #include <sstream>
 #include <thread>
 #include <tuple>
+// LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
+static bool ps2xEnvOn_PS2X_NO_VSYNC_SNAPSHOT() { static const bool on = std::getenv("PS2X_NO_VSYNC_SNAPSHOT") != nullptr; return on; }
 namespace
 {
     struct BlockAgg
@@ -172,6 +175,23 @@ namespace
 }
 
 std::atomic<uint64_t> g_ps2EeSleepNs{0};
+// LOCAL PATCH (netplay pacing, 2026-12-05): in netplay mode real time follows the vblank beat only. The last VBlankStart's
+// cycle and host deadline are the anchor; any cycle's host time = anchor + its distance in cycles. Events' own host
+// deadlines (set from the clock when they were scheduled) made the idle game over-sleep: 33 ms frames ~twice every 0.6 s.
+static uint64_t s_netPaceCycle = 0;
+static std::chrono::steady_clock::time_point s_netPaceHost{};
+static std::chrono::steady_clock::time_point netPaceHost(uint64_t cycle, std::chrono::steady_clock::time_point fallback)
+{
+    static const bool s_off = [] { const char *e = std::getenv("PS2X_NET_PACE_ALL"); return e && e[0] == '1'; }();
+    if (s_off || s_netPaceHost == std::chrono::steady_clock::time_point{} || cycle < s_netPaceCycle)
+        return fallback;
+    const uint64_t d = cycle - s_netPaceCycle;
+    // more than ~2 frames past the last vblank cannot be a normal step: the anchor is stale (a state was loaded and
+    // moved the game clock) - use the event's own deadline until the next vblank sets a new anchor
+    if (d > 2u * static_cast<uint64_t>(EeScheduler::kEeClockHz / 60u))
+        return fallback;
+    return s_netPaceHost + std::chrono::nanoseconds(static_cast<int64_t>(static_cast<double>(d) * 1e9 / static_cast<double>(EeScheduler::kEeClockHz)));
+}
 std::atomic<uint64_t> g_ps2VblankLateNs{0};
 std::atomic<uint64_t> g_ps2VblankLateMaxNs{0};
 std::atomic<uint64_t> g_ps2VblankCount{0};
@@ -562,6 +582,10 @@ void EeScheduler::syncCyclesToHostTime() noexcept
     // a busy guest can fall far behind real time. EE timers and VSync are driven
     // by m_eeCycle; keep it from lagging behind the host clock so time-based
     // waits (e.g. polling GetTimerSystemTime) behave like hardware.
+    // LOCAL PATCH (netplay C1): never in netplay mode - the game clock moves only by the game's own work and the fixed
+    // idle steps (waitForNextEvent), so it reaches the same instruction at the same cycle on every PC.
+    if (ps2x::deterministic())
+        return;
     const auto now = std::chrono::steady_clock::now();
     if (m_hostSyncStart == std::chrono::steady_clock::time_point{})
     {
@@ -1702,10 +1726,119 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 // handler and unmask FINISH in GS_IMR (Shinobi: HySystemBeginFrame waits for it before sending the next
 // frame, otherwise it drops every frame after the first) never saw the interrupt. Raise it once per
 // FINISH flag: when CSR.FINISH is set and IMR.FINISHMSK (bit 9) is clear. Polled on the vblank events.
+// LOCAL PATCH (netplay perf, 2026-12-04): in netplay mode the FINISH interrupt for the drawing queued by a vblank comes a
+// fixed time after it (NetFinishPoll), not at the vblank itself after waiting for all of that drawing: the wait took
+// ~8 ms a frame (both players' views are drawn) and held the game at ~50 fps. The time is game cycles, so it is the same
+// point on every PC. PS2X_NET_FINISH_LAG_US (default 0 = the old wait at the vblank; 8000 = the early FINISH).
+// (2026-12-05) OFF by default: with it the game ran ahead of its own drawing - boot logos all drawn at once in the wrong
+// colours and stage scenery missing (netplay mode only). Do not turn back on without a picture check.
+static uint32_t netFinishLagUs()
+{
+    static const uint32_t s_us = []() {
+        const char *e = std::getenv("PS2X_NET_FINISH_LAG_US");
+        const long us = e ? std::atol(e) : 0;
+        return static_cast<uint32_t>(us < 0 ? 0 : us > 16000 ? 16000 : us);
+    }();
+    return s_us;
+}
+extern std::atomic<uint32_t> g_ps2GsFinishEventsOther, g_ps2GsSignalEventsOther, g_ps2NetCsrBits; // ps2_memory.cpp
+// (ps2_memory.cpp) CSR's SIGNAL / FINISH bits come from the fixed points too, so reading CSR need not wait for the drawing
+bool ps2xNetCsrShadow() { return ps2x::deterministic() && netFinishLagUs() != 0u; }
+
+// LOCAL PATCH (online speed, 2026-12-05, two-PC test: player 2's PC at ~37 fps). In a two-view frame pass A's StartDraw
+// sends pass B's lists (player 2's view) right after the vblank starts, and the vblank END then waited for all of them:
+// player 2's PC drew its own whole view with the game stopped (6-8 ms a frame); player 1's PC skips that view (not shown
+// there), so it never waited. Traced (PS2X_NET_FINISH_TRACE=1): vblank start +0.1 ms game time pass A sends them, +0.5 ms
+// vblank end, +2.6 ms pass B's StartDraw, whose HySystemBeginFrame needs their FINISH. Now ps2_coop.cpp arms
+// g_ps2xNetDeferPending / g_ps2xNetDeferQ (job count with those lists) when pass A sends them; the vblank end does not
+// wait for them; ps2xNetP2FinishNow() at the end of pass A (ps2xSplitLoopAgain: a fixed point of the game, the same on
+// both PCs) waits for jobs 1..Q and raises their FINISH - before pass B needs it, after a whole pass of overlap. If pass B
+// never comes, the next vblank start waits for everything as before. PS2X_NET_P2_FINISH=0: off (the old full wait).
+extern uint64_t g_ps2xNetDeferQ;        // ps2_coop.cpp (netstate)
+extern uint32_t g_ps2xNetDeferPending; // ps2_coop.cpp (netstate)
+extern std::atomic<uint32_t> g_ps2GsFinishEventsVif1;
+static EeScheduler *s_netSched = nullptr;
+static bool s_pollAtVblankStart = false;
+bool ps2xNetP2FinishOn()
+{
+    static const bool s_on = []() { const char *e = std::getenv("PS2X_NET_P2_FINISH"); return !(e && e[0] == '0'); }();
+    return s_on && ps2x::deterministic() && netFinishLagUs() == 0u;
+}
+// (debug, PS2X_NET_FINISH_TRACE=1) frames 3600..3610 of the run: what happens in which order (game cycles, job counts)
+void ps2xNetFinishTrace(const char *what, uint64_t a, uint64_t b)
+{
+    static const auto t0 = std::chrono::steady_clock::now();
+    if (!s_netSched)
+        return;
+    const uint64_t tick = s_netSched->currentVSyncTick();
+    if (tick < 3600u || tick > 3610u)
+        return;
+    std::fprintf(stderr, "[net-trace] %8.3f ms  tick %llu  cycle %llu  %s  (%llu, %llu)\n",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                 static_cast<unsigned long long>(tick), static_cast<unsigned long long>(s_netSched->eeCycleNow()), what,
+                 static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+}
+void ps2xNetP2FinishNow()
+{
+    if (g_ps2xNetDeferPending == 0u || !s_netSched)
+        return;
+    static const bool s_trace = std::getenv("PS2X_NET_FINISH_TRACE") != nullptr;
+    if (s_trace)
+        ps2xNetFinishTrace("end of pass A: player 2's FINISH (waits for jobs to Q)", g_ps2xNetDeferQ, 0u);
+    s_netSched->netDeliverFinishUpTo(g_ps2xNetDeferQ);
+    g_ps2xNetDeferPending = 0u;
+    if (s_trace)
+        ps2xNetFinishTrace("end of pass A: done", g_ps2xNetDeferQ, 0u);
+    static int s_logged = 0;
+    if (s_logged < 1)
+    {
+        ++s_logged;
+        std::fprintf(stderr, "[net-finish] player 2's drawing: FINISH at the end of pass A (not the vblank end)\n");
+    }
+}
+void EeScheduler::netDeliverFinishUpTo(uint64_t queued)
+{
+    const uint64_t at = m_runtime.memory().vif1FinishCountAtPacked(queued);
+    const uint32_t events = static_cast<uint32_t>(at) + g_ps2GsFinishEventsOther.load(std::memory_order_relaxed);
+    if (static_cast<int32_t>(events - m_gsFinishSeen) > 0) // only ever forwards (never a count from before)
+        deliverGsFinishIrq(events);
+}
+
 void EeScheduler::pollGsFinishIrq()
 {
     GSRegisters &gs = m_runtime.memory().gs();
-    const uint32_t events = g_ps2GsFinishEvents.load(std::memory_order_relaxed);
+    // LOCAL PATCH (netplay T3, 2026-12-03): in netplay mode every FINISH the game has sent so far is counted here, not
+    // only the ones the VIF1 / GS thread happened to reach yet (found: _hyIntcGsHandler / HySystemBeginFrame wrote
+    // different counters run to run). This poll runs at fixed points (vblank start / end), so the interrupt does too.
+    if (ps2x::deterministic())
+    {
+        if (netFinishLagUs() != 0u)
+            return; // NetFinishPoll
+        s_netSched = this;
+        const bool atStart = s_pollAtVblankStart;
+        s_pollAtVblankStart = false;
+        if (g_ps2xNetDeferPending != 0u && !atStart)
+            return; // vblank end: player 2's lists are still drawing; their FINISH comes at the end of pass A
+        g_ps2xNetDeferPending = 0u; // (vblank start with them still pending: no pass B came - wait for all, as before)
+        static const bool s_trace = std::getenv("PS2X_NET_FINISH_TRACE") != nullptr;
+        if (s_trace)
+            ps2xNetFinishTrace(atStart ? "vblank start: waits for all drawing" : "vblank end: waits for all drawing",
+                               m_runtime.memory().vif1QueuedCount(), 0u);
+        m_runtime.memory().syncVif1();
+        if (s_trace)
+            ps2xNetFinishTrace("  done", m_runtime.memory().vif1QueuedCount(), 0u);
+        (void)gs;
+        deliverGsFinishIrq(g_ps2GsFinishEventsVif1.load(std::memory_order_relaxed) +
+                           g_ps2GsFinishEventsOther.load(std::memory_order_relaxed));
+        return;
+    }
+    (void)gs;
+    deliverGsFinishIrq(g_ps2GsFinishEvents.load(std::memory_order_relaxed));
+}
+
+void EeScheduler::deliverGsFinishIrq(uint32_t events)
+{
+    GSRegisters &gs = m_runtime.memory().gs();
     static const bool dbg = std::getenv("PS2X_DMA_DEBUG") != nullptr;
     static uint32_t polls = 0u, shown = 0u;
     ++polls;
@@ -2274,6 +2407,8 @@ void EeScheduler::applyPendingPreemption()
     m_timeSliceExpired = false;
 }
 
+void ps2xNetIoNote(uint32_t address, uint64_t value); // ps2_netplay_hash.cpp
+
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
@@ -2284,6 +2419,7 @@ void EeScheduler::processPendingEvents()
     {
         if ((timerInterrupts & (1u << timer)) != 0u)
         {
+            ps2xNetIoNote(0xF0000000u | timer, m_eeCycle); // PS2X_NET_IOTRACE: the cycle each timer interrupt lands at
             dispatchIrq(false, 9u + timer);
         }
     }
@@ -2294,6 +2430,8 @@ void EeScheduler::processPendingEvents()
     }
     for (const EeEvent &event : pending)
     {
+        // PS2X_NET_IOTRACE: events from other threads, and the cycle they are taken at
+        ps2xNetIoNote(0xE0000000u | (static_cast<uint32_t>(event.type) << 16) | (event.id & 0xFFFFu), m_eeCycle);
         processEvent(event);
     }
 
@@ -2316,14 +2454,26 @@ void EeScheduler::processDueDeadlines()
         {
             std::unique_lock lock(m_eventMutex);
             const auto now = std::chrono::steady_clock::now();
+            // LOCAL PATCH (netplay pacing, 2026-12-05): in netplay mode only the vblanks pace the game against real
+            // time. Other events' host deadlines were set from the clock when they were scheduled (timers, alarms):
+            // waiting for them held a vblank back ~16 ms twice every ~0.6 s (33 ms frames, 1% low 26 fps, the game
+            // itself 9 ms). Which events go in the batch is still decided by cycle only (C2), so nothing changes in the
+            // game. PS2X_NET_PACE_ALL=1: the old rule.
+            static const bool s_paceAll = [] { const char *e = std::getenv("PS2X_NET_PACE_ALL"); return e && e[0] == '1'; }();
             for (const ScheduledEvent &item : m_deadlines)
             {
-                if (item.deadlineCycle <= m_eeCycle &&
-                    (pacingDeadline == std::chrono::steady_clock::time_point{} ||
-                     item.hostDeadline < pacingDeadline))
-                {
-                    pacingDeadline = item.hostDeadline;
-                }
+                // LOCAL PATCH (netplay C2): in netplay mode wait for the LATEST host deadline of everything due by cycle,
+                // then take all of it as one batch (sorted by cycle below). Taking only the host-due ones let real time
+                // decide which events went in which batch - their order then differed from PC to PC.
+                if (item.deadlineCycle > m_eeCycle)
+                    continue;
+                auto host = item.hostDeadline;
+                if (ps2x::deterministic() && !s_paceAll && item.event.type != EeEventType::VBlankStart &&
+                    item.event.type != EeEventType::VBlankEnd)
+                    host = now; // (due by cycle: taken now, paces nothing)
+                const bool later = ps2x::deterministic() ? host > pacingDeadline : host < pacingDeadline;
+                if (pacingDeadline == std::chrono::steady_clock::time_point{} || later)
+                    pacingDeadline = host;
             }
 
             if (pacingDeadline == std::chrono::steady_clock::time_point{})
@@ -2335,7 +2485,10 @@ void EeScheduler::processDueDeadlines()
             if (now < pacingDeadline)
             {
                 SleepAccount sleeping;
-                const auto wake = [this]() { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); };
+                // LOCAL PATCH (netplay C1): in netplay mode only a stop interrupts this wait. An event from another
+                // thread used to end it early and let the game run on past the deadline's cycle - how far depended on
+                // this PC.
+                const auto wake = [this]() { return (!ps2x::deterministic() && !m_events.empty()) || m_stopRequested.load(std::memory_order_acquire); };
                 const auto coarse = pacingDeadline - vblankSpin();
                 if (now < coarse)
                     m_eventCv.wait_until(lock, coarse, wake);
@@ -2357,7 +2510,7 @@ void EeScheduler::processDueDeadlines()
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       (ps2x::deterministic() || item.hostDeadline <= pacedNow); });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -2396,6 +2549,27 @@ void EeScheduler::processDueDeadlines()
                     for (ScheduledEvent &item : due)
                         item.hostDeadline += pausedFor; // this vblank and any due with it
                 }
+                // LOCAL PATCH (netplay lockstep pacing, 2026-12-04): the PC running ahead of the other moves its 60 Hz
+                // beat later by a little (net/ps2_lockstep.cpp). Host deadlines only: the game's cycles are untouched.
+                {
+                    extern std::atomic<int64_t> g_ps2xLockstepShiftNs;
+                    const int64_t shift = g_ps2xLockstepShiftNs.exchange(0, std::memory_order_relaxed);
+                    if (shift > 0)
+                    {
+                        const auto by = std::chrono::nanoseconds(shift);
+                        for (ScheduledEvent &item : due)
+                            item.hostDeadline += by;
+                        std::lock_guard lock(m_eventMutex);
+                        for (ScheduledEvent &item : m_deadlines)
+                            item.hostDeadline += by;
+                        updateNextDeadline();
+                    }
+                }
+                if (ps2x::deterministic())
+                {
+                    s_netPaceCycle = scheduled.deadlineCycle;
+                    s_netPaceHost = scheduled.hostDeadline;
+                }
                 const auto lateNow = std::chrono::steady_clock::now();
                 const uint64_t late = lateNow > scheduled.hostDeadline
                                           ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2419,6 +2593,13 @@ void EeScheduler::processDueDeadlines()
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
                               scheduled.hostDeadline + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
+                if (ps2x::deterministic() && netFinishLagUs() != 0u)
+                {
+                    const uint32_t us = netFinishLagUs();
+                    scheduleEvent(scheduled.deadlineCycle + static_cast<uint64_t>(us) * kEeClockHz / 1000000u,
+                                  scheduled.hostDeadline + std::chrono::microseconds(us),
+                                  EeEvent{EeEventType::NetFinishPoll, 0, m_runtime.memory().vif1QueuedCount()});
+                }
             }
             processEvent(scheduled.event);
         }
@@ -2436,7 +2617,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         // LOCAL PATCH: the guest is stopped here, so everything it submitted this frame is already in the VIF1 queue and
         // nothing of the next frame is. Drain it and snapshot the finished frame, in submission order, before the
         // game starts overdrawing its single display buffer.
-        if (!std::getenv("PS2X_NO_VSYNC_SNAPSHOT"))
+        if (!ps2xEnvOn_PS2X_NO_VSYNC_SNAPSHOT())
         {
             // The snapshot is queued behind the frame's transfers on the VIF1 thread, so the game does not wait for
             // them. PS2X_VSYNC_SNAPSHOT_SYNC=1 restores the old behaviour (the game waits for the drain).
@@ -2462,6 +2643,13 @@ void EeScheduler::processEvent(const EeEvent &event)
                 m_runtime.memory().queueVif1Marker(m_runtime.gs().prepareFrameEndPresent());
         }
         ++m_vsyncTick;
+        {
+            extern void ps2xNetHashFrame(PS2Runtime & runtime, uint64_t tick); // net/ps2_netplay_hash.cpp (netplay phase 1)
+            ps2xNetHashFrame(m_runtime, m_vsyncTick);
+            extern void ps2xCriRnaVblank(); // ps2_cri_rna.cpp (netplay S1: the game's ADX clock ticks per frame)
+            if (ps2x::deterministic())
+                ps2xCriRnaVblank();
+        }
         dumpThreadsForDiagnostics();
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
@@ -2502,12 +2690,29 @@ void EeScheduler::processEvent(const EeEvent &event)
             extern void ps2xHapticTraceVsync(uint64_t tick);
             ps2xHapticTraceVsync(m_vsyncTick);
         }
+        s_pollAtVblankStart = true; // (player 2's late FINISH) this poll is the vblank start's
         pollGsFinishIrq();
         dispatchIrq(false, 2u);
         break;
     case EeEventType::ExternalWake:
         completeExternalWait(event.id, event.value, KE_OK);
         break;
+    case EeEventType::NetFinishPoll:
+    {
+        const uint64_t at = m_runtime.memory().vif1FinishCountAtPacked(event.value);
+        const uint32_t finish = static_cast<uint32_t>(at) + g_ps2GsFinishEventsOther.load(std::memory_order_relaxed);
+        const uint32_t signal = static_cast<uint32_t>(at >> 32) + g_ps2GsSignalEventsOther.load(std::memory_order_relaxed);
+        extern uint32_t g_ps2NetSignalSeen; // ps2_memory.cpp (carried with netplay states)
+        if (signal != g_ps2NetSignalSeen)
+        {
+            g_ps2NetSignalSeen = signal;
+            g_ps2NetCsrBits.fetch_or(0x1u, std::memory_order_relaxed);
+        }
+        if (finish != m_gsFinishSeen)
+            g_ps2NetCsrBits.fetch_or(0x2u, std::memory_order_relaxed);
+        deliverGsFinishIrq(finish);
+        break;
+    }
     case EeEventType::VBlankEnd:
         pollGsFinishIrq();
         dispatchIrq(false, 3u);
@@ -2648,12 +2853,41 @@ void EeScheduler::waitForEvent()
     if (hasTimerDeadline)
     {
         const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
-        if (timerHostDeadline < hostDeadline)
+        // LOCAL PATCH (netplay C1): in netplay mode the nearer deadline is the one with the smaller CYCLE, not the
+        // earlier host time (that comparison depended on when this PC got here, and the idle step size follows it).
+        const bool timerFirst = ps2x::deterministic()
+                                    ? (m_deadlines.empty() || m_eeCycle + timerCycles < deadlineCycle)
+                                    : timerHostDeadline < hostDeadline;
+        if (timerFirst)
         {
             deadlineCycle = m_eeCycle + timerCycles;
             hostDeadline = timerHostDeadline;
             deadlineIsTimer = true;
         }
+    }
+
+    // LOCAL PATCH (netplay C1, 2026-12-03): in netplay mode the idle game clock moves in FIXED steps (0.5 ms of EE cycles,
+    // stopping one short of the deadline), never by how much real time a sleep took; real time only paces the steps (each
+    // step waits until the host time its cycle position stands for). Only a stop request wakes the wait: other threads'
+    // events are picked up at the next step, a fixed point (T1 makes their arrival fixed too).
+    if (ps2x::deterministic() && hostDeadline != std::chrono::steady_clock::time_point::max() && deadlineCycle > m_eeCycle)
+    {
+        constexpr uint64_t kStep = kEeClockHz / 2000u; // 0.5 ms
+        hostDeadline = netPaceHost(deadlineCycle, hostDeadline);
+        const uint64_t toDeadline = deadlineCycle - m_eeCycle;
+        const uint64_t step = toDeadline > 1u ? std::min<uint64_t>(kStep, toDeadline - 1u) : toDeadline;
+        const auto paceUntil = hostDeadline - eeCyclesToHostDuration(static_cast<uint32_t>(std::min<uint64_t>(toDeadline - step, 0xFFFFFFFFull)));
+        {
+            SleepAccount sleeping;
+            m_eventCv.wait_until(lock, paceUntil, [this]() { return m_stopRequested.load(std::memory_order_acquire); });
+        }
+        lock.unlock();
+        extern thread_local bool g_ps2xIopIdleStep; // (ps2xIOP iop_emulator.cpp, stats only)
+        g_ps2xIopIdleStep = true;
+        accountCycles(static_cast<uint32_t>(step));
+        g_ps2xIopIdleStep = false;
+        m_checkpointPending.store(true, std::memory_order_release);
+        return;
     }
 
     // LOCAL PATCH: keep the IOP running while every guest thread waits. The IOP runs inline on this thread, so a single
@@ -2916,6 +3150,14 @@ bool EeScheduler::saveStateClean(std::string &why) const
 
 void EeScheduler::saveState(ps2x::savestate::Writer &out) const
 {
+    // (netplay resync debugging) PS2X_SAVESTATE_TRACE=1: each thread's pc / v0 / sp and the current one
+    if (const char *e = std::getenv("PS2X_SAVESTATE_TRACE"); e && e[0] == '1')
+    {
+        std::fprintf(stderr, "[sstrace] %s tick %llu current %d\n", "save", static_cast<unsigned long long>(m_vsyncTick), static_cast<int>(m_currentThreadId));
+        for (const auto &[id, t] : m_threads)
+            std::fprintf(stderr, "[sstrace]   thread %d status %d pc %08x v0 %08x sp %08x inv %zu\n", static_cast<int>(id), static_cast<int>(t.status),
+                         t.activeContext().pc, getRegU32(&t.activeContext(), 2), getRegU32(&t.activeContext(), 29), t.invocations.size());
+    }
     const auto now = std::chrono::steady_clock::now();
     out.section("ee-scheduler");
     out.u32(static_cast<uint32_t>(m_threads.size()));
@@ -2989,9 +3231,18 @@ void EeScheduler::saveState(ps2x::savestate::Writer &out) const
     }
 }
 
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId();
 bool EeScheduler::loadState(ps2x::savestate::Reader &in)
 {
     assertExecutor();
+    // (netplay resync debugging) PS2X_SAVESTATE_TRACE=1: each thread's pc / v0 / sp and the current one
+    if (const char *e = std::getenv("PS2X_SAVESTATE_TRACE"); e && e[0] == '1')
+    {
+        std::fprintf(stderr, "[sstrace] %s tick %llu current %d\n", "before load", static_cast<unsigned long long>(m_vsyncTick), static_cast<int>(m_currentThreadId));
+        for (const auto &[id, t] : m_threads)
+            std::fprintf(stderr, "[sstrace]   thread %d status %d pc %08x v0 %08x sp %08x inv %zu\n", static_cast<int>(id), static_cast<int>(t.status),
+                         t.activeContext().pc, getRegU32(&t.activeContext(), 2), getRegU32(&t.activeContext(), 29), t.invocations.size());
+    }
     const auto now = std::chrono::steady_clock::now();
     if (!in.section("ee-scheduler"))
         return false;
@@ -3124,6 +3375,11 @@ bool EeScheduler::loadState(ps2x::savestate::Reader &in)
         updateNextDeadline();
     }
     m_eventSequence = eventSeq; m_invocationSequence = invocationSeq; m_vsyncTick = vsyncTick;
+    // LOCAL PATCH (netplay resync / join, 2026-12-05): the frame clock (ps2x::gameMs: the port's "seen lately" timers)
+    // follows at once. It was set at the next vblank only, so until then a copy that loaded another PC's state still
+    // had its own frame number (R0: 599 against 6000 - every timer looked fresh, frames drawn differently).
+    ps2x::netTick.store(vsyncTick, std::memory_order_relaxed);
+    s_netPaceHost = {}; // (netplay pacing) the vblank anchor is from before the load: the next vblank sets a new one
     m_vsyncFlagAddress = vsyncFlag; m_vsyncTickAddress = vsyncTickAddr;
     m_gsVSyncCallback = gsCb; m_gsVSyncCallbackGp = gsCbGp; m_gsVSyncCallbackSp = gsCbSp;
     m_gsFinishSeen = gsFinish;
@@ -3131,5 +3387,13 @@ bool EeScheduler::loadState(ps2x::savestate::Reader &in)
     m_checkpointPending.store(false, std::memory_order_release);
     copyMainContextToRuntime();
     publishSnapshot();
+    // (netplay resync debugging) PS2X_SAVESTATE_TRACE=1: each thread's pc / v0 / sp and the current one
+    if (const char *e = std::getenv("PS2X_SAVESTATE_TRACE"); e && e[0] == '1')
+    {
+        std::fprintf(stderr, "[sstrace] %s tick %llu current %d (executor tid %lu)\n", "load", static_cast<unsigned long long>(m_vsyncTick), static_cast<int>(m_currentThreadId), GetCurrentThreadId());
+        for (const auto &[id, t] : m_threads)
+            std::fprintf(stderr, "[sstrace]   thread %d status %d pc %08x v0 %08x sp %08x inv %zu\n", static_cast<int>(id), static_cast<int>(t.status),
+                         t.activeContext().pc, getRegU32(&t.activeContext(), 2), getRegU32(&t.activeContext(), 29), t.invocations.size());
+    }
     return true;
 }

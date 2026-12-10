@@ -241,6 +241,7 @@ enum class EeEventType : uint8_t
     Dmac,
     ExternalWake,
     Alarm,
+    NetFinishPoll, // (netplay) the GS FINISH interrupt for the drawing queued by a vblank, a fixed time after it
 };
 
 struct EeEvent
@@ -342,6 +343,10 @@ public:
     void dispatchIrq(bool dmac, uint32_t cause);
     // LOCAL FIX: raise INTC cause 0 (GS) when CSR.FINISH is set and IMR.FINISHMSK (bit 9) is clear.
     void pollGsFinishIrq();
+    void deliverGsFinishIrq(uint32_t events);
+    // LOCAL PATCH (netplay, 2026-12-05): the game clock in EE cycles (player 2's late FINISH, ps2_coop.cpp trace)
+    [[nodiscard]] uint64_t eeCycleNow() const noexcept { return m_eeCycle; }
+    void netDeliverFinishUpTo(uint64_t queued); // FINISH of drawing jobs 1..queued (waits for them)
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
     // LOCAL PATCH: pause the game (the in-game menu). The game thread stops at the start of the next vblank and waits;

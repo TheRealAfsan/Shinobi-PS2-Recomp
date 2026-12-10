@@ -1,3 +1,6 @@
+#include "../../net/ps2_lockstep.h"
+#include "runtime/ps2_netplay_mode.h"
+#include "runtime/ps2_netstate.h"
 #include <atomic>
 #include <cmath>
 #include <algorithm>
@@ -15,6 +18,8 @@ extern std::atomic<bool> g_ps2StageDetected; // ps2_vu1_core.cpp: a stage is run
 
 // The window loop (ps2_runtime.cpp) sets these: the mouse is captured and turns the camera. The stick values are -1..1.
 std::atomic<bool> g_ps2MouseLookActive{false};
+void ps2xMouseAimLatch(int port, int &ax, int &ay);                 // ps2_runtime.cpp (netplay I2)
+void ps2xMouseAimDeliver(int port, uint64_t tick, int ax, int ay); // ps2_runtime.cpp (netplay I2)
 std::atomic<float> g_ps2MouseStickX{0.0f};
 std::atomic<int> g_ps2MouseWheelNotches{0}; // LOCAL PATCH (mouse in menus): wheel notches not yet used (ps2_pad.cpp)
 std::atomic<float> g_ps2MouseStickY{0.0f};
@@ -84,6 +89,10 @@ namespace ps2_stubs
             uint8_t ry = kPadAnalogCenter;
             uint8_t lx = kPadAnalogCenter;
             uint8_t ly = kPadAnalogCenter;
+            // LOCAL PATCH (netplay I2): mouse camera movement for this frame (whole camera-stick units, signed), carried
+            // with the buttons so both PCs turn the camera the same (0 outside netplay mode).
+            int16_t aimX = 0;
+            int16_t aimY = 0;
         };
 
         struct PadPortState
@@ -143,6 +152,70 @@ namespace ps2_stubs
             int8_t rstickY = 0; // RSUP / RSDOWN
         };
 
+        // The step list of a pad script ("from-to:BTN+BTN;...").
+        std::vector<PadScriptStep> parsePadScriptText(const char *env)
+        {
+            std::vector<PadScriptStep> parsed;
+                static const std::pair<const char *, uint16_t> kNames[] = {
+                {"UP", kPadBtnUp}, {"DOWN", kPadBtnDown}, {"LEFT", kPadBtnLeft}, {"RIGHT", kPadBtnRight},
+                {"CROSS", kPadBtnCross}, {"CIRCLE", kPadBtnCircle}, {"SQUARE", kPadBtnSquare},
+                {"TRIANGLE", kPadBtnTriangle}, {"START", kPadBtnStart}, {"SELECT", kPadBtnSelect},
+                {"L1", kPadBtnL1}, {"R1", kPadBtnR1}, {"L2", kPadBtnL2}, {"R2", kPadBtnR2},
+                {"L3", kPadBtnL3}, {"R3", kPadBtnR3}};
+            std::string text(env);
+            size_t pos = 0u;
+            while (pos < text.size())
+            {
+                const size_t end = std::min(text.find(';', pos), text.size());
+                const std::string item = text.substr(pos, end - pos);
+                pos = end + 1u;
+                const size_t dash = item.find('-');
+                const size_t colon = item.find(':');
+                if (dash == std::string::npos || colon == std::string::npos || colon < dash)
+                {
+                    continue;
+                }
+                PadScriptStep step{};
+                step.from = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
+                step.to = std::strtoull(item.substr(dash + 1u, colon - dash - 1u).c_str(), nullptr, 10);
+                size_t namePos = colon + 1u;
+                while (namePos < item.size())
+                {
+                    const size_t nameEnd = std::min(item.find('+', namePos), item.size());
+                    const std::string name = item.substr(namePos, nameEnd - namePos);
+                    if (name == "LSLEFT") step.stickX = -1;
+                    else if (name == "LSRIGHT") step.stickX = 1;
+                    else if (name == "LSUP") step.stickY = -1;
+                    else if (name == "LSDOWN") step.stickY = 1;
+                    else if (name == "RSLEFT") step.rstickX = -1;
+                    else if (name == "RSRIGHT") step.rstickX = 1;
+                    else if (name == "RSUP") step.rstickY = -1;
+                    else if (name == "RSDOWN") step.rstickY = 1;
+                    for (const auto &[label, mask] : kNames)
+                    {
+                        if (name == label)
+                        {
+                            step.mask = static_cast<uint16_t>(step.mask | mask);
+                        }
+                    }
+                    namePos = nameEnd + 1u;
+                }
+                parsed.push_back(step);
+            }
+            return parsed;
+        }
+
+        // LOCAL PATCH (co-op tests): PS2X_PAD_SCRIPT2, the same kind of script for port 1 (player 2).
+        const std::vector<PadScriptStep> &padScript2()
+        {
+            static const std::vector<PadScriptStep> steps = []()
+            {
+                const char *env = std::getenv("PS2X_PAD_SCRIPT2");
+                return env ? parsePadScriptText(env) : std::vector<PadScriptStep>{};
+            }();
+            return steps;
+        }
+
         const std::vector<PadScriptStep> &padScript()
         {
             static const std::vector<PadScriptStep> steps = []()
@@ -170,52 +243,7 @@ namespace ps2_stubs
                         s_skipScript += std::to_string(t) + "-" + std::to_string(t + 15) + ":START;";
                     env = s_skipScript.c_str();
                 }
-                static const std::pair<const char *, uint16_t> kNames[] = {
-                    {"UP", kPadBtnUp}, {"DOWN", kPadBtnDown}, {"LEFT", kPadBtnLeft}, {"RIGHT", kPadBtnRight},
-                    {"CROSS", kPadBtnCross}, {"CIRCLE", kPadBtnCircle}, {"SQUARE", kPadBtnSquare},
-                    {"TRIANGLE", kPadBtnTriangle}, {"START", kPadBtnStart}, {"SELECT", kPadBtnSelect},
-                    {"L1", kPadBtnL1}, {"R1", kPadBtnR1}, {"L2", kPadBtnL2}, {"R2", kPadBtnR2},
-                    {"L3", kPadBtnL3}, {"R3", kPadBtnR3}};
-                std::string text(env);
-                size_t pos = 0u;
-                while (pos < text.size())
-                {
-                    const size_t end = std::min(text.find(';', pos), text.size());
-                    const std::string item = text.substr(pos, end - pos);
-                    pos = end + 1u;
-                    const size_t dash = item.find('-');
-                    const size_t colon = item.find(':');
-                    if (dash == std::string::npos || colon == std::string::npos || colon < dash)
-                    {
-                        continue;
-                    }
-                    PadScriptStep step{};
-                    step.from = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
-                    step.to = std::strtoull(item.substr(dash + 1u, colon - dash - 1u).c_str(), nullptr, 10);
-                    size_t namePos = colon + 1u;
-                    while (namePos < item.size())
-                    {
-                        const size_t nameEnd = std::min(item.find('+', namePos), item.size());
-                        const std::string name = item.substr(namePos, nameEnd - namePos);
-                        if (name == "LSLEFT") step.stickX = -1;
-                        else if (name == "LSRIGHT") step.stickX = 1;
-                        else if (name == "LSUP") step.stickY = -1;
-                        else if (name == "LSDOWN") step.stickY = 1;
-                        else if (name == "RSLEFT") step.rstickX = -1;
-                        else if (name == "RSRIGHT") step.rstickX = 1;
-                        else if (name == "RSUP") step.rstickY = -1;
-                        else if (name == "RSDOWN") step.rstickY = 1;
-                        for (const auto &[label, mask] : kNames)
-                        {
-                            if (name == label)
-                            {
-                                step.mask = static_cast<uint16_t>(step.mask | mask);
-                            }
-                        }
-                        namePos = nameEnd + 1u;
-                    }
-                    parsed.push_back(step);
-                }
+                parsed = parsePadScriptText(env);
                 return parsed;
             }();
             return steps;
@@ -223,7 +251,8 @@ namespace ps2_stubs
 
         void applyPadScript(PadInputState &state, int port, PS2Runtime *runtime)
         {
-            if (port != 0 || !runtime || padScript().empty())
+            const std::vector<PadScriptStep> &script = port == 0 ? padScript() : padScript2();
+            if (port > 1 || !runtime || script.empty())
             {
                 return;
             }
@@ -244,7 +273,7 @@ namespace ps2_stubs
             const bool stageRunning = ::g_ps2StageDetected.load(std::memory_order_relaxed);
             if (stageRunning && !s_scriptInStage)
                 return;
-            for (const PadScriptStep &step : padScript())
+            for (const PadScriptStep &step : script)
             {
                 if (tick >= step.from && tick <= step.to)
                 {
@@ -495,6 +524,119 @@ namespace ps2_stubs
             data[19] = pressureValue(state, portState, kPadBtnR2);
         }
 
+        // LOCAL PATCH (netplay phase 1, 2026-12-03, reference/netplay_plan.md section 10): buttons recorded / replayed by
+        // frame (vblank number), the unit netplay exchanges.
+        //   PS2X_INPUT_RECORD=<file>  a line "<vblank> <port> <buttons hex> <lx> <ly> <rx> <ry>" whenever a port's input
+        //                             changes (what the game was given, after keyboard / pad / scripts / network)
+        //   PS2X_INPUT_REPLAY=<file>  the game gets exactly that file's input for each vblank on each port, nothing else
+        //                             (before a port's first line: no buttons, sticks centred)
+        struct RecordedInput
+        {
+            uint64_t tick;
+            PadInputState state;
+        };
+        void netInputRecordReplay(PadInputState &state, int port, PS2Runtime *runtime)
+        {
+            if (port < 0 || port > 1 || !runtime)
+                return;
+            static const char *s_rec = std::getenv("PS2X_INPUT_RECORD");
+            static const char *s_rep = std::getenv("PS2X_INPUT_REPLAY");
+            if ((!s_rec || !*s_rec) && (!s_rep || !*s_rep))
+                return;
+            const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+            if (s_rep && *s_rep)
+            {
+                static std::vector<RecordedInput> s_lines[2];
+                static bool s_loaded = false;
+                if (!s_loaded)
+                {
+                    s_loaded = true;
+                    if (std::FILE *f = std::fopen(s_rep, "rb"))
+                    {
+                        unsigned long long t;
+                        int p;
+                        unsigned b, lx, ly, rx, ry;
+                        int ax, ay;
+                        char line[160];
+                        // "<vblank> <port> <buttons> <lx> <ly> <rx> <ry> [<aimx> <aimy>]" (aim: netplay I2, absent = 0)
+                        while (std::fgets(line, sizeof(line), f))
+                        {
+                            ax = ay = 0;
+                            if (std::sscanf(line, "%llu %d %x %u %u %u %u %d %d", &t, &p, &b, &lx, &ly, &rx, &ry, &ax, &ay) < 7)
+                                continue;
+                            if (p == 0 || p == 1)
+                            {
+                                RecordedInput r{t, {}};
+                                r.state.aimX = static_cast<int16_t>(ax);
+                                r.state.aimY = static_cast<int16_t>(ay);
+                                r.state.buttons = static_cast<uint16_t>(b);
+                                r.state.lx = static_cast<uint8_t>(lx);
+                                r.state.ly = static_cast<uint8_t>(ly);
+                                r.state.rx = static_cast<uint8_t>(rx);
+                                r.state.ry = static_cast<uint8_t>(ry);
+                                s_lines[p].push_back(r);
+                            }
+                        }
+                        std::fclose(f);
+                        std::fprintf(stderr, "[input] replaying %s: %zu + %zu changes\n", s_rep, s_lines[0].size(), s_lines[1].size());
+                    }
+                    else
+                        std::fprintf(stderr, "[input] replay file %s not found\n", s_rep);
+                }
+                const std::vector<RecordedInput> &lines = s_lines[port];
+                // the newest change at or before this vblank (lines are in tick order)
+                auto it = std::upper_bound(lines.begin(), lines.end(), tick,
+                                           [](uint64_t t, const RecordedInput &r) { return t < r.tick; });
+                state = it == lines.begin() ? PadInputState{} : std::prev(it)->state;
+                if (it == lines.begin() || std::prev(it)->tick != tick)
+                    state.aimX = state.aimY = 0; // movement belongs to its own frame only
+                return;
+            }
+            static std::FILE *s_out = std::fopen(s_rec, "wb");
+            static PadInputState s_last[2];
+            static bool s_any[2] = {false, false};
+            const PadInputState &last = s_last[port];
+            const bool aim = state.aimX != 0 || state.aimY != 0;
+            if (s_out &&
+                (!s_any[port] || aim || last.aimX != 0 || last.aimY != 0 || last.buttons != state.buttons ||
+                 last.lx != state.lx || last.ly != state.ly || last.rx != state.rx || last.ry != state.ry))
+            {
+                s_any[port] = true;
+                s_last[port] = state;
+                std::fprintf(s_out, "%llu %d %04x %u %u %u %u %d %d\n", static_cast<unsigned long long>(tick), port, state.buttons,
+                             state.lx, state.ly, state.rx, state.ry, state.aimX, state.aimY);
+                std::fflush(s_out);
+            }
+        }
+
+        // LOCAL PATCH (netplay phase 3): this PC's devices as port `port` would read them (pad override, pad backend,
+        // gamepad + keyboard, pad script) - the same steps as readPadPortData below.
+        PadInputState deviceStateFor(int port, int slot, PS2Runtime *runtime, bool analogMode)
+        {
+            PadInputState state;
+            {
+                std::lock_guard<std::mutex> lock(g_padOverrideMutex);
+                if (g_padOverrideEnabled)
+                    return g_padOverrideState;
+            }
+            uint8_t backendData[32]{};
+            if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
+            {
+                state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
+                state.rx = backendData[4];
+                state.ry = backendData[5];
+                state.lx = backendData[6];
+                state.ly = backendData[7];
+            }
+            else if (padScript().empty())
+            {
+                applyGamepadState(state);
+                applyKeyboardState(state, analogMode);
+            }
+            applyPadScript(state, port, runtime);
+            return state;
+        }
+
         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
         {
             if (!outData)
@@ -546,6 +688,62 @@ namespace ps2_stubs
                 }
                 applyPadScript(state, port, runtime);
             }
+            // LOCAL PATCH (netplay I2): this frame's mouse movement joins the port's input (once per frame), then - after
+            // the recording / replay / network has had its say - is handed to the game's camera.
+            const uint64_t aimTick = runtime ? runtime->eeScheduler().currentVSyncTick() : 0u;
+            if (ps2x::deterministic() && port >= 0 && port <= 1)
+            {
+                static uint64_t s_latchTick[2] = {~0ull, ~0ull};
+                static int16_t s_latched[2][2] = {};
+                auto latch = [&](int p) {
+                    if (s_latchTick[p] != aimTick)
+                    {
+                        s_latchTick[p] = aimTick;
+                        int ax = 0, ay = 0;
+                        ps2xMouseAimLatch(p, ax, ay);
+                        s_latched[p][0] = static_cast<int16_t>(std::clamp(ax, -32767, 32767));
+                        s_latched[p][1] = static_cast<int16_t>(std::clamp(ay, -32767, 32767));
+                    }
+                };
+                latch(port);
+                state.aimX = s_latched[port][0];
+                state.aimY = s_latched[port][1];
+                // LOCAL PATCH (netplay phase 3): lockstep. This PC's player is sampled once a frame from its own devices
+                // (port 1's pipeline, whichever port the game reads first) and sent; each port then gets the input
+                // stamped for this frame - the other player's waits here until it has arrived.
+                if (ps2xLockstepActive())
+                {
+                    static uint64_t s_sampled = ~0ull;
+                    if (s_sampled != aimTick)
+                    {
+                        s_sampled = aimTick;
+                        PadInputState dev = port == 0 ? state : deviceStateFor(0, slot, runtime, portState.analogMode);
+                        latch(0);
+                        LsInput ls;
+                        ls.buttons = dev.buttons;
+                        ls.lx = dev.lx;
+                        ls.ly = dev.ly;
+                        ls.rx = dev.rx;
+                        ls.ry = dev.ry;
+                        ls.aimX = s_latched[0][0];
+                        ls.aimY = s_latched[0][1];
+                        ls.flags = ps2xLockstepLocalFlags(aimTick); // (split views take turns when this PC is slow)
+                        ps2xLockstepSample(aimTick, ls);
+                    }
+                    LsInput use;
+                    ps2xLockstepGet(port, aimTick, use);
+                    state.buttons = use.buttons;
+                    state.lx = use.lx;
+                    state.ly = use.ly;
+                    state.rx = use.rx;
+                    state.ry = use.ry;
+                    state.aimX = use.aimX;
+                    state.aimY = use.aimY;
+                }
+            }
+            netInputRecordReplay(state, port, runtime);
+            if (ps2x::deterministic() && port >= 0 && port <= 1)
+                ps2xMouseAimDeliver(port, aimTick, state.aimX, state.aimY);
 
             fillPadStatus(outData, state, portState);
 
@@ -1134,4 +1332,8 @@ namespace ps2_stubs
         g_padOverrideEnabled = false;
         g_padOverrideState = PadInputState{};
     }
+
+    // LOCAL PATCH (netplay resync / join, 2026-12-05): the pads as the game set them up (open, analog, pressure mode, last
+    // data) travel with a netplay save state (runtime/ps2_netstate.h)
+    PS2X_NETSTATE(g_padPorts);
 }

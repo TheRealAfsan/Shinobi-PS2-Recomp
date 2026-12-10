@@ -194,7 +194,7 @@ namespace ps2x::intro
         MFShutdown();
     }
 
-    std::unique_ptr<Video> Video::open(const std::string &path)
+    std::unique_ptr<Video> Video::open(const std::string &path, bool withAudio)
     {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         (void)com; // RPC_E_CHANGED_MODE is fine: COM is already set up on this thread
@@ -246,7 +246,7 @@ namespace ps2x::intro
         PropVariantClear(&duration);
 
         // Sound: the whole track as 16-bit stereo PCM at 48 kHz (a few MB for a short intro).
-        if (IMFSourceReader *audio = openReader(wpath, false))
+        if (IMFSourceReader *audio = withAudio ? openReader(wpath, false) : nullptr)
         {
             audio->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
             if (SUCCEEDED(audio->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE)))
@@ -328,7 +328,7 @@ namespace ps2x::intro
     {
     };
     Video::~Video() = default;
-    std::unique_ptr<Video> Video::open(const std::string &) { return nullptr; }
+    std::unique_ptr<Video> Video::open(const std::string &, bool) { return nullptr; }
     bool Video::pictureAt(double, std::vector<uint8_t> &, bool &finished)
     {
         finished = true;

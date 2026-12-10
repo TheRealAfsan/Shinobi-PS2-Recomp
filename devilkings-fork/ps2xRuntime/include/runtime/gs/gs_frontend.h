@@ -258,6 +258,7 @@ private:
     bool m_hasPreferredDisplaySource = false;
     std::vector<uint8_t> m_hostPresentationFrame;
     std::vector<uint8_t> m_hudScratch;   // GIF packet with the widescreen HUD squeezed (ps2x::hud)
+    std::vector<uint8_t> m_splitScratch; // LOCAL PATCH (co-op split screen test): packet with markers / scissors rewritten
     uint32_t m_hostPresentationWidth = 0;
     uint32_t m_hostPresentationHeight = 0;
     uint32_t m_hostPresentationDisplayFbp = 0;

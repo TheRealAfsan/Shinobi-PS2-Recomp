@@ -278,6 +278,10 @@ private:
 public:
     // LOCAL PATCH: the state of the last translated run on this thread (the VU1 bench's read-set check reads it).
     const ps2x::vu1c::Exec *lastCompiledExec() const { return m_compiledExec.get(); }
+    // LOCAL PATCH (netplay, 2026-12-05): runs started while this is set still run in full (registers and VU memory as
+    // on a PS2), but what they send to the GS is dropped: the other player's view, not shown on this PC.
+    void setDiscardGif(bool discard) { m_discardGif = discard; }
+    bool m_discardGif = false;
 
 private:
     std::unique_ptr<CompiledVerification> m_compiledVerification;

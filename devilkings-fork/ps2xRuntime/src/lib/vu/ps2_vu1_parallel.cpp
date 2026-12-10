@@ -118,8 +118,135 @@ VU1Interpreter::Parallel::~Parallel()
 
 // ---------------------------------------------------------------- worker threads
 
+// LOCAL PATCH (register chain): see Slot::chainFrom. Waits for the run before (it was taken first, so a thread is on
+// it) and copies in the registers it wrote. Gives up, leaving the slot as prepare() filled it, when that slot was filled
+// again meanwhile (redone or reused): the commit checks then decide as before.
+void VU1Interpreter::Parallel::chainRegisters(Slot &slot)
+{
+    slot.chained = 0u;
+    slot.chainVi = 0u;
+    slot.chainVf[0] = slot.chainVf[1] = 0u;
+    slot.chainAcc = 0u;
+    Slot *const before = slot.chainFrom;
+    if (!before)
+        return;
+    const uint32_t generation = slot.chainGeneration;
+    for (;;)
+    {
+        if (before->generation.load(std::memory_order_acquire) != generation)
+            return;
+        if (before->done.load(std::memory_order_acquire))
+            break;
+        pause();
+    }
+    const ps2x::vu1c::Exec &b = before->exec;
+    if (b.exit != ps2x::vu1c::Exit::Ended || before->errors != 0u || b.viBackupValid)
+        return; // that run is done again at its commit: nothing to take from it
+    const uint64_t start = before->startCycle;
+    // What it wrote (ready cycles past its start, as merge() takes them) and what it had taken from the run before it.
+    uint16_t vi = before->chainVi;
+    uint64_t vf[2] = {before->chainVf[0], before->chainVf[1]};
+    uint8_t acc = before->chainAcc;
+    for (uint32_t reg = 1; reg < 16u; ++reg)
+        if (b.viReady[reg] > start)
+            vi = static_cast<uint16_t>(vi | (1u << reg));
+    for (uint32_t reg = 1; reg < 32u; ++reg)
+        for (uint32_t component = 0; component < 4u; ++component)
+            if (b.vfReady[reg][component] > start)
+            {
+                const uint32_t index = reg * 4u + component;
+                vf[index / 64u] |= 1ull << (index % 64u);
+            }
+    for (uint32_t component = 0; component < 4u; ++component)
+        if (b.accReady[component] > start)
+            acc = static_cast<uint8_t>(acc | (1u << component));
+    if ((b.effects & ps2x::vu1c::kEffectDivide) != 0u)
+        acc |= 16u;
+    if ((b.effects & ps2x::vu1c::kEffectI) != 0u)
+        acc |= 32u;
+    if ((b.effects & ps2x::vu1c::kEffectMac) != 0u)
+        acc |= 64u;
+    // Copied aside first: the values count only if the slot was not filled again while they were read.
+    int32_t viValue[16];
+    float vfValue[32][4];
+    float accValue[4];
+    std::memcpy(viValue, b.vi, sizeof(viValue));
+    std::memcpy(vfValue, b.vf, sizeof(vfValue));
+    std::memcpy(accValue, b.acc, sizeof(accValue));
+    const float q = b.q, i = b.i;
+    const uint32_t mac = b.mac;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (before->generation.load(std::memory_order_relaxed) != generation)
+        return;
+
+    VU1State &in = slot.input;
+    ps2x::vu1c::Exec &x = slot.exec;
+    for (uint32_t reg = 1; reg < 16u; ++reg)
+        if ((vi >> reg) & 1u)
+        {
+            in.vi[reg] = static_cast<decltype(in.vi[reg])>(viValue[reg]);
+            x.vi[reg] = static_cast<decltype(x.vi[reg])>(viValue[reg]);
+            x.viReady[reg] = 0u;
+        }
+    for (uint32_t half = 0; half < 2u; ++half)
+    {
+        uint64_t bits = vf[half];
+        while (bits != 0u)
+        {
+            const uint32_t index = half * 64u + lowestBit(bits);
+            bits &= bits - 1u;
+            const uint32_t reg = index / 4u, component = index % 4u;
+            if (reg == 0u)
+                continue;
+            in.vf[reg][component] = vfValue[reg][component];
+            x.vf[reg][component] = vfValue[reg][component];
+            x.vfReady[reg][component] = 0u;
+        }
+    }
+    for (uint32_t component = 0; component < 4u; ++component)
+        if ((acc >> component) & 1u)
+        {
+            in.acc[component] = accValue[component];
+            x.acc[component] = accValue[component];
+            x.accReady[component] = 0u;
+        }
+    if (acc & 16u)
+        in.q = x.q = q;
+    if (acc & 32u)
+        in.i = x.i = i;
+    if (acc & 64u)
+        in.mac = x.mac = mac;
+    // LOCAL PATCH (status chain): the status the run before leaves (as merge() makes it), for a run that starts from it.
+    const uint32_t status = statusAfter(*before, before->statusBase);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (before->generation.load(std::memory_order_relaxed) != generation)
+        return;
+    slot.statusBase = status;
+    if (slot.inputs && (slot.inputs->other & (ps2x::vu1c::kInputStatus | ps2x::vu1c::kInputDynamic)) != 0u)
+        in.status = x.status = status;
+    slot.chainVi = vi;
+    slot.chainVf[0] = vf[0];
+    slot.chainVf[1] = vf[1];
+    slot.chainAcc = acc;
+    slot.chained = 1u;
+}
+
+uint32_t VU1Interpreter::Parallel::statusAfter(const Slot &slot, uint32_t before)
+{
+    const ps2x::vu1c::Exec &x = slot.exec;
+    if (slot.inputs && (slot.inputs->other & ps2x::vu1c::kInputStatus) != 0u)
+        return x.status;
+    uint32_t status = (before | x.status) & 0xFC0u;
+    if (slot.inputs && (slot.inputs->other & ps2x::vu1c::kInputDynamic) != 0u && (x.effects & ps2x::vu1c::kEffectSticky) != 0u)
+        status = x.status & 0xFC0u;
+    status |= ((x.effects & ps2x::vu1c::kEffectStatus) != 0u ? x.status : before) & 0x00Fu;
+    status |= ((x.effects & ps2x::vu1c::kEffectDivide) != 0u ? x.status : before) & 0x030u;
+    return status;
+}
+
 void VU1Interpreter::Parallel::runSlot(Slot &slot)
 {
+    chainRegisters(slot);
     const bool traced = dmaTraceActive();
     if (traced)
         dmaTrace("vu1 run #%llu%s begins", static_cast<unsigned long long>(slot.sequence), slot.exact ? " (again)" : "");
@@ -133,10 +260,24 @@ void VU1Interpreter::Parallel::runSlot(Slot &slot)
     slot.done.store(true, std::memory_order_release);
 }
 
+// LOCAL PATCH (register chain): a chained run is taken only once the run before it has finished (usually by the thread
+// that ran it, straight after), so no thread waits on another.
+bool VU1Interpreter::Parallel::readyToTake(uint64_t sequence)
+{
+    Slot &slot = slotFor(sequence);
+    Slot *const before = slot.chainFrom;
+    if (!before)
+        return true;
+    return before->generation.load(std::memory_order_acquire) != slot.chainGeneration ||
+           before->done.load(std::memory_order_acquire);
+}
+
 bool VU1Interpreter::Parallel::takeAndRun()
 {
     uint64_t next = taken.load(std::memory_order_acquire);
     if (next >= published.load(std::memory_order_acquire))
+        return false;
+    if (!readyToTake(next))
         return false;
     if (taken.compare_exchange_weak(next, next + 1u, std::memory_order_acq_rel))
         runSlot(slotFor(next));
@@ -155,11 +296,15 @@ void VU1Interpreter::Parallel::workerMain()
     const uint32_t workerIndex = s_workers.fetch_add(1u, std::memory_order_relaxed);
     static const uint32_t s_longSpin = []() {
         const char *v = std::getenv("PS2X_VU1_SPIN");
-        return v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 4096u;
+        return v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 4096u; // (16384 tried 2026-11-28: split frames with both views fell from 68% to 50%)
     }();
     static const uint32_t s_shortSpin = []() {
         const char *v = std::getenv("PS2X_VU1_SPIN_OTHERS");
-        return v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 256u;
+        // LOCAL PATCH (split perf, 2026-11-26): with 12 or more logical CPUs every worker spins long: a sleeping one is
+        // woken for nearly every run (NtAlertThreadByThreadId, ~7% of the VIF1 thread in split screen) and measured,
+        // split-screen frames that missed 60 Hz went from 11.1% to 5.4%. Fewer CPUs keep the short spin (the game needs
+        // those cores).
+        return v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : (std::thread::hardware_concurrency() >= 12u ? 4096u : 256u);
     }();
     const uint32_t spinLimit = workerIndex == 0u ? s_longSpin : s_shortSpin;
     while (!stop.load(std::memory_order_acquire))
@@ -309,7 +454,7 @@ bool VU1Interpreter::Parallel::commitFront(bool wait)
                     if (takeRedo())
                         continue;
                     uint64_t next = taken.load(std::memory_order_acquire);
-                    if (next < published.load(std::memory_order_acquire))
+                    if (next < published.load(std::memory_order_acquire) && readyToTake(next))
                     {
                         if (taken.compare_exchange_weak(next, next + 1u, std::memory_order_acq_rel))
                         {
@@ -355,6 +500,44 @@ bool VU1Interpreter::Parallel::commitFront(bool wait)
     return true;
 }
 
+// LOCAL PATCH (input misses log, PS2X_VU1_STATS): which registers a run ahead changed under a run that read them.
+void VU1Interpreter::Parallel::logInputMiss(const Slot &slot) const
+{
+    static const bool s_log = std::getenv("PS2X_VU1_STATS") != nullptr;
+    static uint32_t s_seen = 0, s_lines = 0;
+    if (!s_log || (++s_seen % 251u) != 0u || s_lines >= 200u)
+        return;
+    ++s_lines;
+    const VU1State &now = vu.m_state;
+    const VU1State &then = slot.input;
+    char text[768];
+    int n = std::snprintf(text, sizeof(text), "[vu1-par] inputs miss %s entry %04x ahead %llu:", slot.program->name,
+                          slot.entryPc, static_cast<unsigned long long>(slot.sequence - slot.firstAhead));
+    // LOCAL PATCH (register chain): whether it started from the run before's registers, and (dynamic inputs) only the
+    // registers it read.
+    const bool dyn = (slot.inputs->other & ps2x::vu1c::kInputDynamic) != 0u;
+    n += std::snprintf(text + n, sizeof(text) - n, " [chained %u%s]", slot.chained, slot.chainFrom ? "" : " no run before");
+    for (uint32_t reg = 1; reg < 16u && n < 600; ++reg)
+        if (now.vi[reg] != then.vi[reg] && (!dyn || ((slot.exec.rdVi >> reg) & 1u)))
+            n += std::snprintf(text + n, sizeof(text) - n, " vi%u %x->%x", reg, then.vi[reg], now.vi[reg]);
+    for (uint32_t reg = 1; reg < 32u && n < 700; ++reg)
+        for (uint32_t c = 0; c < 4u; ++c)
+            if (floatBits(now.vf[reg][c]) != floatBits(then.vf[reg][c]) &&
+                (!dyn || ((slot.exec.rdVf[(reg * 4u + c) / 64u] >> ((reg * 4u + c) % 64u)) & 1u)))
+            {
+                n += std::snprintf(text + n, sizeof(text) - n, " vf%u%c", reg, "xyzw"[c]);
+                break;
+            }
+    if (floatBits(now.i) != floatBits(then.i)) n += std::snprintf(text + n, sizeof(text) - n, " I");
+    if (floatBits(now.q) != floatBits(then.q)) n += std::snprintf(text + n, sizeof(text) - n, " Q");
+    if (now.mac != then.mac) n += std::snprintf(text + n, sizeof(text) - n, " MAC");
+    if (now.status != then.status && (!dyn || (slot.exec.rdOther & ps2x::vu1c::kInputStatus) || (then.status & 0xFC0u & ~now.status)))
+        n += std::snprintf(text + n, sizeof(text) - n, " ST %x->%x", then.status, now.status);
+    if (now.clip != then.clip) n += std::snprintf(text + n, sizeof(text) - n, " CLIP");
+    std::fprintf(stderr, "%s (dyn %d rdVi %x)\n", text, (slot.inputs->other & ps2x::vu1c::kInputDynamic) ? 1 : 0,
+                 static_cast<unsigned>(slot.exec.rdVi));
+}
+
 bool VU1Interpreter::Parallel::inputsMatch(const Slot &slot) const
 {
     const ps2x::vu1c::EntryInputs &in = *slot.inputs;
@@ -394,6 +577,9 @@ bool VU1Interpreter::Parallel::inputsMatch(const Slot &slot) const
         if ((x.rdOther & ps2x::vu1c::kInputMac) != 0u && now.mac != then.mac)
             return false;
         if ((x.rdOther & ps2x::vu1c::kInputStatus) != 0u && now.status != then.status)
+            return false;
+        // LOCAL PATCH (status chain): sticky bits it started with go into the merge: they must be set now too.
+        if ((then.status & 0xFC0u & ~now.status) != 0u)
             return false;
         if ((x.rdOther & ps2x::vu1c::kInputP) != 0u && floatBits(now.p) != floatBits(then.p))
             return false;
@@ -493,6 +679,8 @@ bool VU1Interpreter::Parallel::readsAhead(const Slot &slot) const
 
 void VU1Interpreter::Parallel::submitPath1(const Slot &slot)
 {
+    if (slot.discardGif)
+        return;
     size_t offset = 0;
     for (uint32_t size : slot.gifSizes)
     {
@@ -536,6 +724,7 @@ bool VU1Interpreter::Parallel::commitRun(Slot &slot)
         {
             ++stats.rerunInputs;
             ++entry.inputFailures;
+            logInputMiss(slot);
         }
         else if (readsAhead(slot))
         {
@@ -546,13 +735,28 @@ bool VU1Interpreter::Parallel::commitRun(Slot &slot)
             ok = true;
         if (!ok)
         {
-            ++entry.failures;
+            // LOCAL PATCH (register chain): a chained run whose run before failed too started from that run's wrong
+            // registers: not this start point's fault, so it does not count towards its backing off.
+            const bool cascade = slot.chained && lastFailedSequence + 1u == slot.sequence;
+            if (cascade)
+            {
+                --entry.attempts;
+                ++stats.cascades;
+            }
+            else
+                ++entry.failures;
+            lastFailedSequence = slot.sequence;
             // Stale: a worker does it again from the exact state (committedMemory is what it
             // would have found), unless only the ordinary path can (an unfinished state).
-            redo = clean;
+            // LOCAL PATCH (register chain): a cascade (the runs after it are chained to it and fail too) is done
+            // again here at once: a round trip to a worker for each run of the chain cost far more than the runs.
+            static const bool s_cascadeHere = []() { const char *e = std::getenv("PS2X_VU1_CASCADE_WORKER"); return !(e && e[0] == '1'); }();
+            redo = clean && !(cascade && s_cascadeHere);
         }
     }
 
+    if (slot.chained)
+        ++stats.chainedRuns;
     if (redo)
     {
         prepare(slot, slot.mscal, slot.mscal ? slot.entryPc : (v.m_state.pc & v.microAddressMask()), slot.top,
@@ -681,6 +885,9 @@ void VU1Interpreter::Parallel::merge(Slot &slot)
         {
             // The run started with a clear status: its sticky bits add to the ones before.
             uint32_t status = (s.status | x.status) & 0xFC0u;
+            // LOCAL PATCH (status chain): a dynamic-input run started from the status before: an FSSET in it set them.
+            if ((slot.inputs->other & ps2x::vu1c::kInputDynamic) != 0u && (x.effects & ps2x::vu1c::kEffectSticky) != 0u)
+                status = x.status & 0xFC0u;
             status |= ((x.effects & ps2x::vu1c::kEffectStatus) != 0u ? x.status : s.status) & 0x00Fu;
             status |= ((x.effects & ps2x::vu1c::kEffectDivide) != 0u ? x.status : s.status) & 0x030u;
             s.status = status;
@@ -741,11 +948,14 @@ void VU1Interpreter::Parallel::rerun(Slot &slot, QwordSet &written)
     // ordinary way, as execute()/resume() would have.
     std::memcpy(scratch.data(), committedMemory.data(), dataSize);
     inCommit = true;
+    const bool discardBefore = vu.m_discardGif;
+    vu.m_discardGif = slot.discardGif;
     if (slot.mscal)
         vu.execute(vuCode, codeSize, committedMemory.data(), dataSize, *gs, memory, slot.entryPc, slot.top, slot.itop,
                    slot.maxCycles);
     else
         vu.resume(vuCode, codeSize, committedMemory.data(), dataSize, *gs, memory, slot.top, slot.itop, slot.maxCycles);
+    vu.m_discardGif = discardBefore;
     inCommit = false;
     written = {};
     for (uint32_t q = 0; q < kQwords; ++q)
@@ -904,6 +1114,8 @@ void VU1Interpreter::Parallel::reportStats()
                  "no inputs %.0f, backing off %.0f\n",
                  stats.refusals[1] / window, stats.refusals[2] / window, stats.refusals[3] / window,
                  stats.refusals[4] / window, stats.refusals[5] / window, stats.refusals[6] / window);
+    std::fprintf(stderr, "[vu1-par] started from the run before's registers: %.0f per s, failed after the run before failed: %.0f per s\n",
+                 stats.chainedRuns / window, stats.cascades / window);
     for (EntryStats &entry : entries)
     {
         std::fprintf(stderr,
@@ -937,6 +1149,11 @@ void VU1Interpreter::Parallel::prepare(Slot &slot, bool mscal, uint32_t entryPc,
     slot.exact = exact;
     slot.startCycle = v.m_cycle;
     slot.csr = (_mm_getcsr() & ~0x6000u) | 0x6000u | 0x0040u; // round to zero, as run() sets, and DAZ
+    // LOCAL PATCH (register chain): a new filling (a worker chaining from this slot gives up); set by the caller
+    // after prepare() for a run that should chain.
+    slot.generation.fetch_add(1u, std::memory_order_acq_rel);
+    slot.chainFrom = nullptr;
+    slot.chained = 0u;
 
     VU1State &in = slot.input;
     in = v.m_state;
@@ -957,7 +1174,15 @@ void VU1Interpreter::Parallel::prepare(Slot &slot, bool mscal, uint32_t entryPc,
         in.vf[0][2] = 0.0f;
         in.vf[0][3] = 1.0f;
     }
-    if (!exact && (slot.inputs->other & ps2x::vu1c::kInputStatus) == 0u)
+    slot.statusBase = v.m_state.status;
+    // LOCAL PATCH (status chain): a dynamic-input run (it records whether it reads the status) starts from the status
+    // the runs ahead leave, checked at the commit (inputsMatch); before, it started clear and failed whenever it read
+    // a status that was not 0.
+    static const uint32_t s_keepStatus = []() {
+        const char *e = std::getenv("PS2X_VU1_DYNSTATUS");
+        return (e && e[0] == '0') ? ps2x::vu1c::kInputStatus : (ps2x::vu1c::kInputStatus | ps2x::vu1c::kInputDynamic);
+    }();
+    if (!exact && (slot.inputs->other & s_keepStatus) == 0u)
         in.status = 0u; // the run's own sticky bits, for the merge
 
     std::memcpy(slot.memory.data(), source, dataSize);
@@ -1119,6 +1344,15 @@ bool VU1Interpreter::runInParallel(bool mscal, uint8_t *vuCode, uint32_t codeSiz
     slot.sequence = sequence;
     slot.firstAhead = p.committedRuns;
     p.prepare(slot, mscal, entryPc, top, itop, maxCycles, vuData, false);
+    slot.discardGif = m_discardGif;
+    // LOCAL PATCH (register chain): the run just before is not in effect yet: start from its registers (Slot::chainFrom).
+    static const bool s_chain = []() { const char *e = std::getenv("PS2X_VU1_CHAIN"); return e && e[0] == '1'; }();
+    if (s_chain && sequence > p.committedRuns)
+    {
+        Parallel::Slot &before = p.slotFor(sequence - 1u);
+        slot.chainFrom = &before;
+        slot.chainGeneration = before.generation.load(std::memory_order_acquire);
+    }
 
     if (p.items.empty())
     {

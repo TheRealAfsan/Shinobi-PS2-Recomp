@@ -15,6 +15,8 @@
 #include <mutex>
 #include <sstream>
 
+bool ps2xLockstepRefuseSetting(const char *section, const char *key); // net/ps2_lockstep.cpp (netplay)
+
 namespace ps2x::settings
 {
     namespace
@@ -357,6 +359,12 @@ namespace ps2x::settings
                      "Loads replacement textures (an HD HUD, for example) from the textures folder next to the launcher. "
                      "Without a pack installed nothing changes. Shift+F5 switches it while playing.",
                      Kind::Bool, "true", nullptr, {}, {}, 0, 0, nullptr, true});
+                // LOCAL PATCH (HD movies, GitHub #31): replacement videos from the movies folder (ps2_fmv_replace.cpp).
+                add({"video", "hd_movies", "HD movies",
+                     "Plays replacement videos (upscaled story movies, for example) from the movies folder next to the "
+                     "launcher instead of the game's own movie pictures. The game's sound, subtitles and skipping stay as "
+                     "they are. Without the files nothing changes.",
+                     Kind::Bool, "true", nullptr, {}, {}, 0, 0, nullptr, true});
                 add({"video", "dump_textures", "Save textures (for pack makers)",
                      "Saves every texture the game uses to textures/SLUS-20459/dumps, to make an HD pack from. Leave it off "
                      "to play: it slows the game while new textures appear.",
@@ -646,6 +654,56 @@ namespace ps2x::settings
             add({"game", "hide_hud", "Hide HUD",
                  "Hides health, kunai, magic, the TATE counter and boss gauges for a clean screen. F5 switches it while playing.",
                  Kind::Bool, "false", nullptr, {}, {}, 0, 0, nullptr, true});
+            // LOCAL PATCH (co-op, ps2_coop.cpp): 2 players in split screen. Read when a stage starts.
+            add({"coop", "enabled", "2-player co-op (split screen)",
+                 "A second Hotsuma for a friend on the same PC: each player has their own half of the screen, camera, "
+                 "health and HUD, and enemies go after both. The screen joins for cutscenes and loading. A fallen player is "
+                 "out until the end of the stage; game over when both fall.",
+                 Kind::Bool, "false", nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"coop", "split", "Split", "Left / right: player 1 left, player 2 right. Top / bottom: player 1 on top.",
+                 Kind::Choice, "vertical", nullptr, {"vertical", "horizontal"}, {"Left / right", "Top / bottom"}, 0, 0, nullptr, true});
+            add({"coop", "p2_input", "Player 2 plays with",
+                 "Keyboard and mouse (player 1 on the controller), the second controller, or the right side of the "
+                 "keyboard (arrows + number pad) while player 1 keeps the usual keys.",
+                 Kind::Choice, "keyboard", nullptr, {"keyboard", "pad2", "keyboard_shared"},
+                 {"Keyboard and mouse", "Second controller", "Keyboard, right side"}, 0, 0, nullptr, true});
+            // Which device plays for whom (the launcher's Co-op side select): "pad1:p1,kb1:p2,kb2:,pad2:". kb1 = the
+            // usual keys + mouse, kb2 = arrows + number pad. Empty = the "Player 2 plays with" choice above.
+            add({"coop", "performance", "Split-screen speed",
+                 "Auto: both halves new every frame while the PC keeps up, taking turns when it would slow the game down. "
+                 "Smooth: always both (the game may slow down in big fights). Steady: always taking turns (each half 30 fps, "
+                 "the game always at full speed).",
+                 Kind::Choice, "auto", "PS2X_SPLIT_PERF", {"auto", "smooth", "steady"}, {"Auto", "Smooth", "Steady"}, 0, 0, nullptr, true});
+            add({"coop", "devices", "Devices (set in the launcher)",
+                 "Which controller or keyboard layout plays for each player, as set in the launcher's Co-op side select.",
+                 Kind::Path, "pad1:p1,kb1:p2", nullptr, {}, {}, 0, 0, nullptr, true});
+            // LOCAL PATCH (online co-op, 2026-11-29: src/lib/net, reference/online_coop_plan.md). Set by the launcher's
+            // Online page; only [online] mode = host makes this game host (player 2 plays from another PC).
+            add({"online", "mode", "Online (set in the launcher)", "host = player 2 joins from another PC.", Kind::Path, "",
+                 nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"online", "lobby", "Online lobby", "The lobby that swaps the join codes (tools/online/worker).", Kind::Path,
+                 "", nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"online", "name", "Online name", "Shown to the other player.", Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr,
+                 true});
+            add({"online", "turn", "TURN relay", "host:port of a TURN relay for strict networks (optional).", Kind::Path, "",
+                 nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"online", "turn_user", "TURN user", "", Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"online", "turn_pass", "TURN password", "", Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"coop", "respawn", "Co-op respawn",
+                 "10 (default) / 30 = a fallen player is back after that many seconds, beside the other, with a third of their "
+                 "health; off = out until the end of the stage. Both down at once is game over.",
+                 Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr, true});
+            // (2026-12-09, user) the online info in the bottom left (also Shift+F2). Off: only problems show there.
+            add({"online", "stats", "Online info",
+                 "On: room, ping, input delay and sync in the bottom left while playing online. Off: only shown when "
+                 "something needs you (waiting for the other player, paused, a player left, out of sync). Shift+F2.",
+                 Kind::Choice, "on", nullptr, {"on", "off"}, {"On", "Off"}, 0, 0, nullptr, true});
+            add({"online", "public", "List my room publicly",
+                 "true = the room shows in the launcher's server browser (with [online] name) while waiting for player 2.",
+                 Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr, true});
+            add({"online", "bitrate", "Online picture quality",
+                 "Mbit/s at most for player 2's picture (default 8; lowered by itself when the connection loses packets).",
+                 Kind::Path, "", nullptr, {}, {}, 0, 0, nullptr, true});
             // LOCAL PATCH: the performance overlay (FPS, frame time, 1% low, CPU, GPU, RAM, VRAM) in the top-left corner.
             add({"performance", "stats_overlay", "Performance overlay",
                  "FPS, frame time, 1% lows, CPU and GPU use, RAM and VRAM in the top-left corner while you play.",
@@ -653,7 +711,7 @@ namespace ps2x::settings
             add({"performance", "show_fps", "Mostrar FPS", "Contador de quadros por segundo no canto da tela.",
                  Kind::Bool, "false", nullptr, {}, {}, 0, 0, nullptr, true});
             // Áudio
-            add({"audio", "volume", "Volume", "The game's overall volume (music, voices and effects), 0 to 100.", Kind::Number, "100", nullptr, {}, {}, 0,
+            add({"audio", "volume", "Volume", "The game's overall volume (music, voices and effects), 0 to 100.", Kind::Number, "100", "PS2X_VOLUME", {}, {}, 0,
                  100, nullptr, true});
             {
                 // LOCAL PATCH: PCSX2's SPU2 core (default) or the runtime's own older sound model (iop_spu2.cpp).
@@ -932,6 +990,17 @@ namespace ps2x::settings
     void set(const char *section, const char *key, const std::string &value)
     {
         State &s = state();
+        // LOCAL PATCH (netplay, 2026-12-04): online play keeps the host's game settings on both PCs for the session
+        {
+            bool changes = false;
+            {
+                std::lock_guard<std::mutex> lock(s.mutex);
+                const auto previous = s.values.find(keyOf(section, key));
+                changes = s.loaded && (previous == s.values.end() || previous->second != value);
+            }
+            if (changes && ps2xLockstepRefuseSetting(section, key))
+                return;
+        }
         std::lock_guard<std::mutex> lock(s.mutex);
         {
             // LOCAL DEBUG: who changed what while the game runs ("[settings]" lines in the log).

@@ -336,6 +336,7 @@ public:
     // Hardware register interface
     bool writeIORegister(uint32_t address, uint32_t value);
     uint32_t readIORegister(uint32_t address);
+    uint32_t readIORegisterImpl(uint32_t address);
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
@@ -404,6 +405,14 @@ public:
     // the first VIF1 transfer.
     void enableVif1ThreadByDefault();
     void syncVif1();
+    // (netplay) how many drawing jobs the EE has queued so far; and, after waiting for the VIF1 thread to get that far,
+    // how many GS FINISH signals those jobs (and no later ones) gave
+    uint64_t vif1QueuedCount() const { return m_vif1Queued.load(std::memory_order_acquire); }
+    uint64_t vif1FinishCountAtPacked(uint64_t queued); // FINISH count | SIGNAL count << 32
+    // (netplay resync) the drawing-job numbering and FINISH / SIGNAL counts NetFinishPoll events refer to: carried with a
+    // state so a loaded one finds the same numbers (the VIF1 thread must be idle: a clean point)
+    std::vector<uint64_t> netplayCountsSave();
+    void netplayCountsLoad(const std::vector<uint64_t> &v);
     // syncVif1 that says why (a 0xFFFF00nn code for the call site), so the wait statistics can name what the game waits on.
     void syncVif1For(uint32_t reason);
     // LOCAL PATCH: runs `marker` on the VIF1 thread once every transfer queued before this call has been processed
@@ -534,6 +543,7 @@ public:
     std::deque<Vif1Job> m_vif1Jobs;        // m_vif1Mutex
     bool m_vif1Stop = false;               // m_vif1Mutex
     uint64_t m_vif1Finished = 0u;          // m_vif1Mutex
+    std::vector<uint64_t> m_vif1FinishRing; // m_vif1Mutex: FINISH | SIGNAL << 32 counts (VIF1 thread) after job n
     uint32_t m_vif1StopBits = 0u;          // m_vif1Mutex: D/T stop bits of the last VU1 run
     bool m_vif1StopPending = false;        // m_vif1Mutex
     std::atomic<uint64_t> m_vif1Queued{0u};

@@ -47,6 +47,14 @@ namespace ps2x::vu1c
     // checksum then differs too).
     inline const bool g_vu1FastMode = []
     {
+        // LOCAL PATCH (2026-12-05, user: "turn fast vu on for online"): online games always use it (both PCs alike: it
+        // saves player 2's PC ~2 ms a frame; VU1 only draws, so the two games stay identical). PS2X_NET_FAST_VU=0: off.
+        if (const char *ls = std::getenv("PS2X_LOCKSTEP"); ls && *ls)
+        {
+            const char *n = std::getenv("PS2X_NET_FAST_VU");
+            if (!(n && n[0] == '0'))
+                return true;
+        }
         const char *e = std::getenv("PS2X_VU1_FAST");
         return e && e[0] != '\0' && e[0] != '0';
     }();

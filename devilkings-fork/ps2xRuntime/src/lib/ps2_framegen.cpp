@@ -224,6 +224,23 @@ void main()
 {
     vec2 q = gl_FragCoord.xy / outSize;
     vec2 px = 1.0 / outSize;
+    // (2026-12-05, user online: "frame gen made the shurikens ghost way too hard") what stands still on the screen - the
+    // HUD over a moving scene - is shown as it is: a spot and its four neighbours the same in both real pictures take B
+    // unmoved. The motion found around the HUD is the scene's behind it, and moving the HUD's pixels with it drew them
+    // smeared and doubled.
+    {
+        float still = 0.0;
+        still += length(texture(frameA, q).rgb - texture(frameB, q).rgb);
+        still += length(texture(frameA, q + vec2(px.x, 0.0)).rgb - texture(frameB, q + vec2(px.x, 0.0)).rgb);
+        still += length(texture(frameA, q - vec2(px.x, 0.0)).rgb - texture(frameB, q - vec2(px.x, 0.0)).rgb);
+        still += length(texture(frameA, q + vec2(0.0, px.y)).rgb - texture(frameB, q + vec2(0.0, px.y)).rgb);
+        still += length(texture(frameA, q - vec2(0.0, px.y)).rgb - texture(frameB, q - vec2(0.0, px.y)).rgb);
+        if (still < 0.05)
+        {
+            finalColor = vec4(texture(frameB, q).rgb, 1.0);
+            return;
+        }
+    }
     vec2 v = texture(flowMid, q).xy;
     vec2 pA = q + t * v * px;
     vec2 pB = q - (1.0 - t) * v * px;

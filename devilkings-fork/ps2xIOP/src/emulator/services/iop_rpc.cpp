@@ -135,7 +135,11 @@ namespace ps2x::iop::detail
             for (uint32_t i = 0u; i < pendingCount; ++i)
             {
                 const PendingTransfer &transfer = pending[i];
-                if (!m_host.readGuest(transfer.destination, scratch.data(), transfer.size))
+                // LOCAL PATCH (2026-12-05, netplay IOP worker): only the range is checked - reading the EE's memory here
+                // (the contents were never used) would have to wait for the game's next sync point in netplay mode
+                uint32_t first = 0u, last = 0u;
+                if (!m_host.normalizeGuestAddress(transfer.destination, first) ||
+                    !m_host.normalizeGuestAddress(transfer.destination + transfer.size - 1u, last) || last < first)
                 {
                     dbgFail("EE-destination-not-readable", transfer.destination, transfer.size);
                     setV0(0u);

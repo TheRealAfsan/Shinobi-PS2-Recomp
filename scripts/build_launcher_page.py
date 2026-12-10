@@ -376,6 +376,107 @@ template = must_replace(template, '<sc-for list="{{modRows}}" as="m" hint-placeh
                         '<sc-for list="{{modRows}}" as="m" hint-placeholder-count="4">')
 
 
+# ---- LOCAL PATCH (co-op page order): the Co-op page's speed row and side select come after its switches (co-op on /
+# off, top / bottom), so the page reads top to bottom: turn co-op on, pick the speed, give each player their devices.
+COOP_BLOCK = (
+    # (2026-12-02, user: "local co-op should be here [on the main screen], and be moved out of the mod menu") the Local
+    # Co-op screen, a dialog like Online / Game File (modal 'coop'): the two co-op switches, the speed, the side select
+    '<sc-if value="{{showCoop}}" hint-placeholder-val="{{false}}">'
+    '<div class="coopwrap">'
+    '<sc-for list="{{coopModRows}}" as="m" hint-placeholder-count="2">'
+    '<div class="mrow"><div><b>{{m.name}}</b><span>{{m.desc}}</span></div>'
+    '<label class="sw"><input type="checkbox" checked="{{m.on}}" sc-camel-on-change="{{m.toggle}}" aria-label="{{m.name}}"><i></i></label></div>'
+    '</sc-for>'
+    # (2026-12-02, user) what happens when a player falls: back after 10 s / 30 s with a third of their health, or out
+    # until the end of the stage
+    '<div class="mrow scarfrow"><div><b>Respawn</b><span>{{coopRespDesc}}</span></div>'
+    '<div class="segs" style="flex:0 0 auto" role="group" aria-label="Respawn">'
+    '<sc-for list="{{coopRespChips}}" as="h" hint-placeholder-count="3">'
+    '<button class="seg {{h.cls}}" aria-pressed="{{h.on}}" sc-camel-on-click="{{h.pick}}">{{h.name}}</button>'
+    '</sc-for></div></div>'
+    '<div class="mrow scarfrow"><div><b>Split-screen speed</b><span>{{coopPerfDesc}}</span></div>'
+    '<div class="segs" style="flex:0 0 auto" role="group" aria-label="Split-screen speed">'
+    '<sc-for list="{{coopPerfChips}}" as="h" hint-placeholder-count="3">'
+    '<button class="seg {{h.cls}}" aria-pressed="{{h.on}}" sc-camel-on-click="{{h.pick}}">{{h.name}}</button>'
+    '</sc-for></div></div>'
+    # (2026-12-02, user: "shit design ... 4 toggles, do this better") who plays with what: quick presets, then one row
+    # per device with a Player 1 / Off / Player 2 switch, and a summary of both players
+    # (2026-12-02, user: too complicated) two player cards, one device each, arrows to change it
+    '<div class="coopboard"><div class="cb2">'
+    '<sc-for list="{{coopCards}}" as="c" hint-placeholder-count="2">'
+    '<div class="cbcard"><b class="cbpl">{{c.player}}</b>'
+    '<div class="cbpick"><button class="cbarr2" aria-label="Previous device for {{c.player}}" sc-camel-on-click="{{c.prev}}">&#9664;</button>'
+    '<div class="cbmid"><i>{{c.icon}}</i><b>{{c.name}}</b><span class="{{c.subCls}}">{{c.sub}}</span></div>'
+    '<button class="cbarr2" aria-label="Next device for {{c.player}}" sc-camel-on-click="{{c.next}}">&#9654;</button></div>'
+    '</div></sc-for></div>'
+    '<div style="display:flex;justify-content:center;margin-top:8px"><button class="btn" sc-camel-on-click="{{coopPlay}}"><span class="lab">Play co-op</span></button></div></div>'
+    '<div class="cbnote" style="margin-top:10px">Playing with a friend on another PC? Use <b>Online</b> on the main screen.</div>'
+    '</div>'
+    '</sc-if>'
+)
+
+# LOCAL PATCH (online co-op server browser, 2026-11-29, user: "a server browser in the launcher itself ... a button called
+# Online which shows all of the available rooms"): the Online screen, a dialog like Game File, opened from the main
+# screen's Online button. Top: the open rooms (the lobby's public list) with Join; then hosting (name, list publicly,
+# Host online) and joining with a code. Inserted before the Game File box at the end of the build.
+ONLINE_BOX = (
+    '<sc-if value="{{showOnline}}" hint-placeholder-val="{{false}}">'
+    '<div class="onl">'
+    '<div class="onlhead"><b>OPEN ROOMS</b><span>{{roomsStatus}}</span>'
+    '<button class="btn onlsmall" sc-camel-on-click="{{roomsRefresh}}"><span class="lab">Refresh</span></button></div>'
+    '<div class="onllist">'
+    '<sc-if value="{{roomsEmpty}}" hint-placeholder-val="{{true}}"><div class="onlempty">{{roomsNote}}</div></sc-if>'
+    '<sc-for list="{{roomRows}}" as="r" hint-placeholder-count="3">'
+    '<div class="onlrow"><div class="onlwho"><b>{{r.name}}</b><span>Room {{r.room}} &middot; waiting {{r.wait}}</span></div>'
+    '<button class="btn onlsmall" sc-camel-on-click="{{r.join}}"><span class="lab">{{r.joinLabel}}</span></button></div>'
+    '</sc-for>'
+    '</div>'
+    '<div class="onlcols">'
+    '<div class="onlcol"><div class="onlhead"><b>HOST A GAME</b></div>'
+    '<input class="onlin" type="text" maxlength="24" placeholder="Your name" value="{{onlineName}}" '
+    'sc-camel-on-change="{{onlineNameSet}}" aria-label="Your name in the room list" spellcheck="false">'
+    '<button class="onlchk {{onlinePubCls}}" sc-camel-on-click="{{onlinePubToggle}}" aria-label="List my room publicly">{{onlinePubLabel}}</button>'
+    '<sc-if value="{{onlineHasRoom}}" hint-placeholder-val="{{false}}"><div class="onlroom"><span class="onlrl">ROOM CODE</span>'
+    '<b>{{onlineRoom}}</b><button class="btn onlsmall" sc-camel-on-click="{{onlineRoomCopy}}"><span class="lab">Copy</span></button></div></sc-if>'
+    '<button class="btn" sc-camel-on-click="{{onlineHost}}"><span class="lab">{{onlineHostLabel}}</span></button>'
+    '<div class="onlnote">{{onlineHostNote}}</div></div>'
+    '<div class="onlcol"><div class="onlhead"><b>JOIN WITH A CODE</b></div>'
+    '<input class="onlin" type="text" placeholder="Room code (6 letters) or long code" value="{{onlineCode}}" '
+    'sc-camel-on-change="{{onlineCodeSet}}" aria-label="Room code or code from the host" spellcheck="false">'
+    '<button class="btn" sc-camel-on-click="{{onlineJoin}}"><span class="lab">Join</span></button>'
+    '<div class="onlnote">For a friend\'s private room: they read you the code from their game. You join as player 2 with your own copy of the game; the host picks the settings and the stage.</div></div>'
+    '</div>'
+    '<div class="onlnote onlfoot">{{onlineNote}}</div>'
+    '</div>'
+    '</sc-if>'
+)
+ONLINE_CSS = (
+    '.onl{display:flex;flex-direction:column;gap:10px;text-align:left}'
+    '.onlhead{display:flex;align-items:center;gap:10px;font-size:12px;letter-spacing:.14em;color:#d8d8dc}'
+    '.onlhead b{font-weight:800}.onlhead span{flex:1;color:#8c8c94;letter-spacing:.04em}'
+    '.onllist{min-height:110px;max-height:186px;overflow-y:auto;border:1px solid rgba(255,255,255,.14);'
+    'background:rgba(0,0,0,.35);padding:5px}'
+    '.onlempty{padding:36px 14px;text-align:center;color:#9a9aa2;font-size:13px;line-height:1.5}'
+    '.onlrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;margin:4px 0;'
+    'background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.10);border-left:3px solid #b0101a}'
+    '.onlrow:hover{background:rgba(176,16,26,.16);border-color:rgba(255,255,255,.22)}'
+    '.onlwho{display:flex;flex-direction:column;min-width:0;gap:2px}.onlwho b{font-size:15px;color:#f2f2f4;overflow:hidden;'
+    'text-overflow:ellipsis;white-space:nowrap}.onlwho span{font-size:12px;color:#9a9aa2;letter-spacing:.03em}'
+    '.btn.onlsmall{width:auto;flex:0 0 auto;padding:0 22px;min-height:34px}'
+    '.onlcols{display:flex;gap:16px}.onlcol{flex:1;display:flex;flex-direction:column;gap:9px;min-width:0}'
+    '.onlin{font:inherit;font-size:14px;padding:9px 11px;border:1px solid rgba(255,255,255,.22);background:rgba(0,0,0,.45);'
+    'color:#f2f2f4;outline:none}.onlin:focus{border-color:#b0101a}.onlin::placeholder{color:#7a7a82}'
+    '.onlchk{font:inherit;font-size:13px;text-align:left;padding:8px 11px;border:1px solid rgba(255,255,255,.22);'
+    'background:rgba(255,255,255,.04);color:#c8c8cc;cursor:pointer;line-height:1.35}'
+    '.onlchk:hover{border-color:rgba(255,255,255,.4)}'
+    '.onlchk.on{background:rgba(176,16,26,.28);border-color:#d0202c;color:#fff;font-weight:700}'
+    '.onlroom{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.06)}'
+    '.onlroom>.onlrl{font-size:11px;letter-spacing:.12em;color:#9a9aa2}.onlroom b{flex:1;font-size:34px!important;line-height:1.1;letter-spacing:.18em!important;color:#fff!important;font-family:Consolas,monospace!important;font-weight:700}'
+    '.onlnote{font-size:12px;color:#9a9aa2;line-height:1.45}.onlfoot{border-top:1px solid rgba(255,255,255,.12);padding-top:9px}'
+)
+
+# (the Co-op block is inserted at the end of the build: see "co-op page order" further down)
+
 # ---- LOCAL PATCH: settings panel in three tabs (Display / Graphics / Controller), window mode dropdown, haptics ----
 CHK = ('<span class="bx"><svg width="12" height="10" sc-camel-view-box="0 0 12 10" aria-hidden="true"><path d="M1 5l3.5 3.5L11 1.5" '
        'fill="none" stroke="#fff" stroke-width="2.2"></path></svg></span>')
@@ -440,11 +541,13 @@ template = template[:_m.start()] + (
 css_tabs = ('html.manual-only body>*:not([role=dialog]){visibility:hidden!important}html body .pad-focus.pad-focus.pad-focus{outline:3px solid #ff1f3d!important;outline-offset:-3px!important;box-shadow:inset 0 0 14px rgba(255,31,61,.55),0 0 14px rgba(255,31,61,.7)!important;position:relative;z-index:2}.tabs{margin:0 0 6px;flex-shrink:0}.grp label.chk{height:26px!important;min-height:0!important}.tabs .seg{flex:1 1 auto;min-width:0;padding-left:6px!important;padding-right:6px!important;font-size:12.5px!important;letter-spacing:0!important}html.tabbed .grp>*{animation:none!important;opacity:1!important}.segs:not(.tabs):has(.seg:nth-of-type(6)) .seg{font-size:13px!important;padding-left:2px!important;padding-right:2px!important;letter-spacing:0!important;white-space:nowrap}'
             '.grp>sc-if>div,.grp sc-if>div{margin-bottom:2px}')
 # LOCAL PATCH: Mod Menu pages: the dialog keeps one size on every page, the page bar stays at the top while scrolling.
-css_tabs += '.db:has(.modnav){min-height:min(430px,52vh)}.modnav{position:sticky;top:0;z-index:3;background:#0c0c0d;margin-bottom:6px}'
+css_tabs += '.db:has(.modnav){min-height:min(430px,52vh)}.modnav{position:sticky;top:0;z-index:3;background:#0c0c0d;margin-bottom:6px;box-shadow:0 -28px 0 #0c0c0d,0 6px 0 #0c0c0d}'
+# LOCAL PATCH (layout check 2026-11-25): the solid bands above and below the page bar keep scrolled text from showing
+# through the dialog's padding ("...side select below." peeked over the tabs).
 # Mod Menu page bar: every page's name side by side, slanted tabs overlapping their neighbours, the current one raised.
-css_tabs += ('.modnav{grid-template-columns:auto minmax(0,1fr) auto}.modnav .tnav{flex:0 0 auto;position:relative;z-index:4}.modnav .mtabs{display:flex;justify-content:center;align-items:center;padding:4px 8px;min-width:0}'
-             '.modnav .mtab{position:relative;margin:0 -5px;padding:7px 12px;background:#18181b;border:1px solid #34343a;color:#8b8b92;'
-             'font:inherit;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap;cursor:pointer;'
+css_tabs += ('.modnav{grid-template-columns:auto minmax(0,1fr) auto}.modnav .tnav{flex:0 0 auto;position:relative;z-index:4}.modnav .mtabs{display:flex;justify-content:safe center;align-items:center;padding:4px 10px;min-width:0;overflow-x:auto;scrollbar-width:none}.modnav .mtabs::-webkit-scrollbar{display:none}'
+             '.modnav .mtab{position:relative;margin:0 -4px;padding:7px 9px;flex:0 0 auto;background:#18181b;border:1px solid #34343a;color:#8b8b92;'
+             'font:inherit;font-size:10.5px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;white-space:nowrap;cursor:pointer;'
              'transform:skewX(-14deg);transition:transform .2s cubic-bezier(.2,.8,.3,1),background .2s,color .2s,box-shadow .2s;z-index:1}'
              '.modnav .mtab>span{display:inline-block;transform:skewX(14deg)}'
              '.modnav .mtab:hover{color:#e6e6e6;background:#222226;z-index:2}'
@@ -1627,6 +1730,28 @@ L("""  sig(s) {
     this.host.postMessage(lines.join('\\n'));
   }
 
+  // (server browser, 2026-11-29) asks the launcher for the open rooms (it reads them from the lobby: 'rooms:<json>')
+  roomsAsk(byHand) {
+    if (!this.host) { if (byHand) this.toastMsg('Launcher host not connected'); return; }
+    this.roomsLast = Date.now();
+    this.setState({ roomsBusy: true });
+    this.host.postMessage('rooms');
+  }
+
+  // every 15 s while the Online screen is open and the window is shown, and at once when it opens (started once, from
+  // the first render)
+  roomsTimer() {
+    if (this.roomsTimerOn) return '';
+    this.roomsTimerOn = true;
+    let wasOpen = false;
+    setInterval(() => {
+      const open = this.state && this.state.modal === 'online' && document.visibilityState === 'visible';
+      if (open && (!wasOpen || Date.now() - (this.roomsLast || 0) > 15000)) this.roomsAsk(false);
+      wasOpen = open;
+    }, 1000);
+    return '';
+  }
+
   // The F1 menu's controller, read by the game and sent here (see ps2_ingame_menu.h padEvent).
   padCmd(name) {
     // The launcher reads a DualSense itself (launcher_dualsense.cpp): from now on the page's own Gamepad API leaves Sony pads to it.
@@ -1717,6 +1842,27 @@ L("""  sig(s) {
   onHost(msg) {
     const m = typeof msg === 'string' ? msg : '';
     if (m.indexOf('pad:') === 0) { this.padCmd(m.slice(4)); return; }
+    // (server browser) the open rooms from the lobby, or why they could not be read
+    if (m.indexOf('rooms:') === 0) {
+      let list = [];
+      let me = 0;
+      let total = 0;
+      try { const j = JSON.parse(m.slice(6)); list = Array.isArray(j.rooms) ? j.rooms : []; me = j.me | 0; total = j.total | 0; } catch (err) { list = []; }
+      // (2026-12-02) the host's country by name (Windows shows flag emoji as letters) and whether its version can be joined
+      let names = null;
+      try { names = new Intl.DisplayNames(['en'], { type: 'region' }); } catch (err) { names = null; }
+      const where = (cc) => { if (!/^[A-Z]{2}$/.test(cc || '')) return ''; try { return (names && names.of(cc)) || cc; } catch (err) { return cc; } };
+      this.setState({ rooms: list.filter((r) => r && /^[A-Z0-9]{6}$/.test(r.room)).map((r) => ({
+        room: r.room, name: String(r.name || 'Player').slice(0, 24), age: Math.max(0, r.age | 0),
+        where: where(r.country), other: !!(me && (r.ver | 0) && (r.ver | 0) !== me), newer: (r.ver | 0) > me,
+      })), roomsTotal: total, roomsErr: '', roomsBusy: false });
+      return;
+    }
+    if (m.indexOf('rooms-error:') === 0) { this.setState({ roomsErr: m.slice(12), roomsBusy: false, rooms: null }); return; }
+    // (2026-12-03) Create room: the launcher made the room at the lobby; its code is shown here at once
+    if (m.indexOf('room:') === 0) { this.setState({ oroom: m.slice(5), oroomBusy: false }); return; }
+    if (m.indexOf('room-error:') === 0) { this.setState({ oroomBusy: false }); this.toastMsg(m.slice(11)); return; }
+    if (m.indexOf('toast:') === 0) { this.toastMsg(m.slice(6)); return; } // (a plain message from the launcher)
     if (m === 'manualhide') { this.manualHide(); return; }
     if (m === 'max:1' || m === 'max:0') { document.documentElement.classList.toggle('maxed', m === 'max:1'); return; }
     if (m === 'saved') { this.setState({ saved: this.sig(this.state) }); this.toastMsg('Settings saved'); }
@@ -1790,6 +1936,133 @@ if guide_ids:
 # Scarf colour row (Mod Menu).
 L("""      modRows: modRows,""",
   """      modRows: modRows,
+      modTabCoop: s.modTab === 'coop',
+      coopModRows: gameModRows.filter((r) => r.cat === 'coop'), // (2026-12-02: on the Local Co-op screen)
+      coopRespChips: [['10', 'After 10 s'], ['30', 'After 30 s'], ['off', 'End of stage']].map((c) => ({ name: c[1], on: (s.coopresp || '10') === c[0], cls: (s.coopresp || '10') === c[0] ? 'on' : '', pick: () => this.setState({ coopresp: c[0] }) })),
+      coopRespDesc: ({ '10': 'A fallen player comes back after 10 seconds, beside the other, with a third of their health. Both down at once: game over.',
+                       '30': 'A fallen player comes back after 30 seconds, beside the other, with a third of their health. Both down at once: game over.',
+                       off: 'Hardcore: a fallen player is out until the end of the stage. Both down: game over.' })[s.coopresp || '10'],
+      // (2026-12-02, user: the device table was too complicated) one device per player, arrows step through the devices
+      // the other player is not using
+      coopCards: (() => {
+        let pads = [];
+        try { pads = Array.from((navigator.getGamepads && navigator.getGamepads()) || []).filter((g) => g); } catch (e) { pads = []; }
+        const padName = (i) => { const g = pads[i]; return g ? (/dualsense|ps5/i.test(g.id) ? 'DualSense connected' : /xbox|xinput/i.test(g.id) ? 'Xbox controller connected' : 'connected') : 'not connected yet'; };
+        const DEV = [['pad1', '\uD83C\uDFAE', 'Controller 1', () => padName(0), () => !pads[0]],
+                     ['pad2', '\uD83C\uDFAE', 'Controller 2', () => padName(1), () => !pads[1]],
+                     ['kb1', '\u2328', 'Keyboard', () => 'WASD + mouse', () => false],
+                     ['kb2', '\u2328', 'Keyboard (other side)', () => 'arrows + number pad', () => false]];
+        const cur = { p1: '', p2: '' };
+        (s.coopdev || 'pad1:p1,kb1:p2').split(',').forEach((x) => { const kv = x.split(':'); if ((kv[1] === 'p1' || kv[1] === 'p2') && !cur[kv[1]] && DEV.some((d) => d[0] === kv[0])) cur[kv[1]] = kv[0]; });
+        if (!cur.p1) cur.p1 = cur.p2 === 'pad1' ? 'kb1' : 'pad1';
+        if (!cur.p2) cur.p2 = cur.p1 === 'kb1' ? 'pad1' : 'kb1';
+        const save = (p1, p2) => this.setState({ coopdev: p1 + ':p1,' + p2 + ':p2' });
+        return ['p1', 'p2'].map((who) => {
+          const other = cur[who === 'p1' ? 'p2' : 'p1'];
+          const i = DEV.findIndex((d) => d[0] === cur[who]);
+          const d = DEV[i < 0 ? 0 : i];
+          const step = (dir) => () => {
+            let j = i;
+            do { j = (j + dir + DEV.length) % DEV.length; } while (DEV[j][0] === other);
+            who === 'p1' ? save(DEV[j][0], other) : save(other, DEV[j][0]);
+          };
+          return { player: who === 'p1' ? 'PLAYER 1' : 'PLAYER 2', icon: d[1], name: d[2], sub: d[3](), subCls: d[4]() ? 'dim' : '',
+                   prev: step(-1), next: step(1) };
+        });
+      })(),
+      coopPlay: () => {
+        const m = (this.state.coopdev || 'pad1:p1,kb1:p2');
+        if (!/:p1(,|$)/.test(m) || !/:p2(,|$)/.test(m)) { this.toastMsg('Give each player a controller or a keyboard layout first'); return; }
+        this.setState({ coop: true });
+        setTimeout(() => this.send('play'), 0);
+      },
+      // (server browser, 2026-11-29) name, public switch and the open rooms (C++ 'rooms' command -> 'rooms:<json>')
+      onlineName: s.oname || '',
+      onlineNameSet: (e) => {
+        const name = String((e && e.target && e.target.value) || '').replace(/[\\r\\n=]/g, ' ').trim().slice(0, 24);
+        this.setState({ oname: name });
+        if (this.host) this.host.postMessage('onlinepref\\noname=' + name); // (kept at once: launcher 'onlinepref')
+      },
+      openOnline: () => this.setState({ modal: 'online' }),
+      // (2026-12-02) the Local Co-op screen (its own dialog; the Mod Menu has no Co-op page any more)
+      openCoop: () => this.setState({ modal: 'coop' }),
+      showCoop: s.modal === 'coop',
+      showOnline: s.modal === 'online',
+      onlinePubCls: s.opub ? 'on' : '',
+      onlinePubLabel: s.opub ? '✔ My room is listed publicly (anyone can join)' : '☐ List my room publicly (off: only people with the code)',
+      onlineHostNote: s.opub
+        ? 'Create room gives you a code here at once. Send it to player 2, then Start game. Your room is also in everyone\\'s list under your name.'
+        : 'Create room gives you a code here at once. Send it to player 2, then Start game. Private: only people with the code can join.',
+      onlinePubToggle: () => {
+        const on = !s.opub;
+        this.setState({ opub: on });
+        if (this.host) this.host.postMessage('onlinepref\\nopub=' + (on ? 1 : 0));
+      },
+      roomsRefresh: () => this.roomsAsk(true),
+      roomsTick: this.roomsTimer(),
+      roomsStatus: s.roomsBusy ? 'refreshing...' : (s.rooms ? ((s.roomsTotal > s.rooms.length) ? (s.rooms.length + ' of ' + s.roomsTotal + ' rooms (newest)')
+        : (s.rooms.length + (s.rooms.length === 1 ? ' room' : ' rooms'))) : ''),
+      roomsEmpty: !(s.rooms && s.rooms.length),
+      roomsNote: s.roomsErr ? s.roomsErr
+        : (s.rooms ? 'No open rooms right now. Host one with "List my room publicly" on, or press Refresh.' : 'Press Refresh to see the open rooms.'),
+      roomRows: (s.rooms || []).map((r) => ({
+        name: r.name, room: r.room,
+        wait: (r.age < 60 ? r.age + ' s' : Math.floor(r.age / 60) + ' min') + (r.where ? ' \\u00b7 ' + r.where : '')
+          + (r.other ? ' \\u00b7 different version' : ''),
+        // (2026-12-02, X17) a newer room: Update runs the launcher's update when one is offered; an older room: the host
+        // has to update, said so
+        joinLabel: !r.other ? 'Join' : r.newer ? 'Update' : 'Old version',
+        join: () => {
+          if (!r.other) { this.send('join', { code: r.room }); return; }
+          if (!r.newer) { this.toastMsg(r.name + ' runs an older version of the game: they need to update their launcher before you can join'); return; }
+          if (this.state.updTag && this.host && !(this.state.updBusy >= 0)) {
+            this.setState({ updBusy: 0, modal: null }); this.host.postMessage('update\\nurl=' + this.state.updUrl); return;
+          }
+          this.toastMsg('That room runs a newer version of the game: restart the launcher to get the update, then join');
+        },
+      })),
+      onlineCode: s.ocode || '',
+      onlineCodeSet: (e) => this.setState({ ocode: String((e && e.target && e.target.value) || '').trim() }),
+      // (2026-12-03) Create room makes the code here at once (launcher 'makeroom'); Start game then hosts that room
+      onlineRoom: s.oroom || '',
+      onlineHasRoom: !!s.oroom,
+      onlineHostLabel: s.oroom ? 'Start game' : (s.oroomBusy ? 'Creating room...' : 'Create room'),
+      onlineRoomCopy: () => { if (this.state.oroom) { this.send('copy', { text: this.state.oroom }); this.toastMsg('Room code ' + this.state.oroom + ' copied'); } },
+      onlineHost: () => {
+        if (!this.state.oroom) {
+          if (!this.state.oroomBusy) { this.setState({ oroomBusy: true }); this.send('makeroom'); }
+          return;
+        }
+        // (2026-12-02) the host runs the game: without game files, say so and open the Game File screen
+        if (!this.state.installed) { this.toastMsg('The host needs the game: choose your game file first'); this.setState({ modal: 'game' }); return; }
+        if (this.state.launch === 'running' || this.state.launch === 'launching') { this.toastMsg('The game is already running'); return; }
+        const m = (this.state.coopdev || 'pad1:p1,kb1:p2');
+        if (!/:p1(,|$)/.test(m)) { this.toastMsg('Give player 1 a controller or a keyboard layout first'); return; }
+        this.setState({ coop: true });
+        setTimeout(() => this.send('play', { online: 1 }), 0);
+      },
+      onlineJoin: () => {
+        const c = String(this.state.ocode || '').trim();
+        if (!c) { this.toastMsg('Type the room code from the host'); return; }
+        // (2026-12-04, netplay) player 2 runs the game too
+        if (!this.state.installed) { this.toastMsg('Player 2 needs the game too: choose your game file first'); this.setState({ modal: 'game' }); return; }
+        if (this.state.launch === 'running' || this.state.launch === 'launching') { this.toastMsg('The game is already running'); return; }
+        this.send('join', { code: /^SHN\\d:/i.test(c) ? c : c.toUpperCase() });
+      },
+      onlineNote: s.lobby
+        ? 'Online co-op (beta): both players run the game on their own PC, in step. The host makes the room and picks the settings and the save; player 2 types the room code. Each of you sees your own ninja, full screen. Ping, packet loss and the sync check show in the bottom left.'
+        : 'Host: press Host online; your code is copied to the clipboard (and saved as game/online_code.txt). Send it to player 2, who pastes it here and presses Join; then paste their answer here on your PC and press Join.',
+      coopPerfChips: [['auto', 'Auto'], ['smooth', 'Smooth'], ['steady', 'Steady']].map((c) => ({ name: c[1], on: (s.coopperf || 'auto') === c[0], cls: (s.coopperf || 'auto') === c[0] ? 'on' : '', pick: () => this.setState({ coopperf: c[0] }) })),
+      coopPerfDesc: ({ auto: 'Auto: both halves new every frame while your PC keeps up; in big fights they take turns, so the game never slows down.',
+                       smooth: 'Smooth: both halves new every frame, always. The game can slow down in big fights.',
+                       steady: 'Steady: the halves take turns (each 30 fps); the game always runs at full speed.' })[s.coopperf || 'auto'],
+      coopNote: (() => {
+        const m = (s.coopdev || 'pad1:p1,kb1:p2');
+        const has1 = /:p1(,|$)/.test(m), has2 = /:p2(,|$)/.test(m);
+        if (!s.coop) return 'Turn on 2-player co-op above (or press Play co-op), then give each player a controller or a keyboard layout.';
+        if (!has1 || !has2) return 'Each player needs at least one device: set one to Player 1 and one to Player 2 (or pick a quick setup).';
+        return 'Keyboard 1 and Keyboard 2 share one keyboard, so two people can play on it. The game picks up changes when a stage starts.';
+      })(),
       scarfDesc: s.scarf ? 'Hotsuma\\'s scarf in ' + s.scarf.toUpperCase() + '. Save to keep it; it changes in game straight away.' : 'Hotsuma\\'s scarf, red as in the original game. Pick a swatch or any colour.',
       scarfHex: s.scarf || '#b0161e',
       scarfSwatches: [['Original red', ''], ['Blue', '#2456d6'], ['Purple', '#7b35c9'], ['Green', '#2b9a45'],
@@ -1973,7 +2246,7 @@ L("""    else if (m.indexOf('error:') === 0) {""",
     else if (m.indexOf('install-error:') === 0) { this.setState({ installPct: -1, installFile: '', isoMsg: m.slice(14) }); this.toastMsg(m.slice(14)); }
     else if (m.indexOf('error:') === 0) {""")
 L("""    const modalTitles = { controller: 'Configure Controller', mods: 'Mod Menu', credits: 'Credits', guides: 'Guides' };""",
-  """    const modalTitles = { controller: 'Configure Controller', mods: 'Mod Menu', credits: 'Credits', guides: 'Guides', game: 'Game File' };""")
+  """    const modalTitles = { controller: 'Configure Controller', mods: 'Mod Menu', credits: 'Credits', guides: 'Guides', game: 'Game File', online: 'Online Co-op', coop: 'Local Co-op' };""")
 L("""        if (st.launch === 'launching') return;
         if (st.launch === 'running') { this.send('stop'); return; }""",
   """        if (!st.installed) { this.setState({ modal: 'game' }); return; }
@@ -2291,7 +2564,7 @@ L("""win: s.win, haptics: s.haptics, hapStr: s.hapStr, trig: s.trig, bind: s.bin
   """win: s.win, haptics: s.haptics, hapStr: s.hapStr, trig: s.trig, texf: s.texf, scrf: s.scrf, dith: s.dith, mip: s.mip, upfix: s.upfix, ovl: s.ovl, cam: s.cam, lvoice: s.lvoice || 'en', ltext: s.ltext || 'en', bind: s.bind""")
 L("""add('trig', s.trig ? 1 : 0);""",
   """add('trig', s.trig ? 1 : 0);
-    add('texf', s.texf || 'ps2'); add('scrf', s.scrf || 'smooth'); add('dith', s.dith !== false ? 1 : 0); add('mip', s.mip !== false ? 1 : 0); add('upfix', s.upfix !== false ? 1 : 0); add('ovl', s.ovl ? 1 : 0); add('cam', s.cam ? 1 : 0); add('hud', s.hud ? 1 : 0); add('bars', s.bars ? 1 : 0); add('scol', s.scol !== false ? 1 : 0); add('noscarf', s.noscarf ? 1 : 0); add('nohunger', s.nohunger ? 1 : 0); add('norecenter', s.norecenter ? 1 : 0); add('roundhud', s.roundhud !== false ? 1 : 0); add('unlockall', s.unlockall ? 1 : 0); add('fairboss', s.fairboss ? 1 : 0); add('bosshp', s.bosshp || '50'); add('infhealth', s.infhealth ? 1 : 0); add('vol', s.vol || '100'); add('fov', s.fov || '100'); add('lvoice', s.lvoice || 'en'); add('ltext', s.ltext || 'en'); add('hdtex', s.hdtex !== false ? 1 : 0); add('dumptex', s.dumptex ? 1 : 0); add('fg', s.fg ? 1 : 0); add('lowlat', s.lowlat ? 1 : 0); add('fgt', s.fgt || 'monitor');""")
+    add('texf', s.texf || 'ps2'); add('scrf', s.scrf || 'smooth'); add('dith', s.dith !== false ? 1 : 0); add('mip', s.mip !== false ? 1 : 0); add('upfix', s.upfix !== false ? 1 : 0); add('ovl', s.ovl ? 1 : 0); add('cam', s.cam ? 1 : 0); add('hud', s.hud ? 1 : 0); add('bars', s.bars ? 1 : 0); add('scol', s.scol !== false ? 1 : 0); add('noscarf', s.noscarf ? 1 : 0); add('nohunger', s.nohunger ? 1 : 0); add('norecenter', s.norecenter ? 1 : 0); add('roundhud', s.roundhud !== false ? 1 : 0); add('coop', s.coop ? 1 : 0); add('cooptb', s.cooptb ? 1 : 0); add('p2pad', s.p2pad ? 1 : 0); add('p2kb', s.p2kb ? 1 : 0); add('coopdev', s.coopdev || 'pad1:p1,kb1:p2'); add('coopperf', s.coopperf || 'auto'); add('coopresp', s.coopresp || '10'); add('opub', s.opub ? 1 : 0); add('oname', String(s.oname || '').replace(/[\\r\\n=]/g, ' ')); add('unlockall', s.unlockall ? 1 : 0); add('fairboss', s.fairboss ? 1 : 0); add('bosshp', s.bosshp || '50'); add('infhealth', s.infhealth ? 1 : 0); add('vol', s.vol || '100'); add('fov', s.fov || '100'); add('lvoice', s.lvoice || 'en'); add('ltext', s.ltext || 'en'); add('hdtex', s.hdtex !== false ? 1 : 0); add('hdmov', s.hdmov !== false ? 1 : 0); add('dumptex', s.dumptex ? 1 : 0); add('fg', s.fg ? 1 : 0); add('lowlat', s.lowlat ? 1 : 0); add('fgt', s.fgt || 'monitor');""")
 L("""[['display', 'Display'], ['graphics', 'Graphics'], ['controller', 'Controller']]""",
   """[['display', 'Display'], ['graphics', 'Graphics'], ['effects', 'Effects'], ['perf', 'FPS'], ['jukebox', 'Jukebox'], ['languages', 'Languages'], ['controller', 'Controls'], ['features', 'Feature Set']]""")
 L("""      tabController: s.tab === 'controller',""",
@@ -2368,7 +2641,7 @@ L("""    const init = window.__launcherInit || null;""",
       l1: 'l1', r1: 'r1', l2: 'l2', r2: 'r2', start: 'start', select: 'select', l3: 'l3', r3: 'r3' };
     const init = window.__launcherInit || null;""")
 L("""bind: s.bind, mods: s.mods });""",
-  """bind: s.bind, pbind: s.pbind, invX: !!s.invX, invY: !!s.invY, ovl: !!s.ovl, cam: !!s.cam, hud: !!s.hud, bars: !!s.bars, scol: s.scol !== false, noscarf: !!s.noscarf, nohunger: !!s.nohunger, norecenter: !!s.norecenter, roundhud: s.roundhud !== false, unlockall: !!s.unlockall, fairboss: !!s.fairboss, bosshp: s.bosshp || '50', infhealth: !!s.infhealth, hdtex: s.hdtex !== false, dumptex: !!s.dumptex, fg: !!s.fg, lowlat: !!s.lowlat, fgt: s.fgt || 'monitor', vol: s.vol || '100', fov: s.fov || '100', mods: s.mods });""")
+  """bind: s.bind, pbind: s.pbind, invX: !!s.invX, invY: !!s.invY, ovl: !!s.ovl, cam: !!s.cam, hud: !!s.hud, bars: !!s.bars, scol: s.scol !== false, noscarf: !!s.noscarf, nohunger: !!s.nohunger, norecenter: !!s.norecenter, roundhud: s.roundhud !== false, coop: !!s.coop, cooptb: !!s.cooptb, p2pad: !!s.p2pad, p2kb: !!s.p2kb, coopdev: s.coopdev || 'pad1:p1,kb1:p2', coopperf: s.coopperf || 'auto', unlockall: !!s.unlockall, fairboss: !!s.fairboss, bosshp: s.bosshp || '50', infhealth: !!s.infhealth, hdtex: s.hdtex !== false, hdmov: s.hdmov !== false, dumptex: !!s.dumptex, fg: !!s.fg, lowlat: !!s.lowlat, fgt: s.fgt || 'monitor', vol: s.vol || '100', fov: s.fov || '100', mods: s.mods });""")
 L("""add('trig', s.trig ? 1 : 0);""",
   """add('trig', s.trig ? 1 : 0);
     add('invX', s.invX ? 1 : 0); add('invY', s.invY ? 1 : 0);
@@ -2456,6 +2729,8 @@ L("""    const modRows = MODS.map((m) => ({""",
     const GAME_MODS = [
       ['cam', 'Close-up camera (F3)', 'A closer, over-the-shoulder camera for more intimate combat.', false, 'camera'],
       ['norecenter', 'No camera recentering', 'The camera keeps your angle instead of swinging behind Hotsuma as he runs. The right stick and camera reset still work.', false, 'camera'],
+      ['coop', '2-player co-op (split screen)', 'A second Hotsuma (green scarf) for a friend on the same PC. Each player has their own half of the screen, camera, health and HUD; enemies go after both. The screen joins for cutscenes and loading. A fallen player comes back after a while (Respawn, below); game over when both are down at once. Pick who plays with what in the side select below.', false, 'coop'],
+      ['cooptb', 'Split top / bottom', 'Player 1 on top, player 2 below. Off: player 1 left, player 2 right.', false, 'coop'],
       ['roundhud', 'Round HUD in widescreen', 'On a wide screen the HUD keeps its real shape: a round health ring, narrow kunai, each piece at its own edge. Off: stretched with the picture, as the original widescreen hack.', true, 'look'],
       ['hud', 'Hide HUD (F5)', 'Health, kunai, magic, TATE counter and boss gauges hidden for a clean screen.', false, 'look'],
       ['bars', 'IMAX mode (F7)', 'Full-screen TATE finishing moves: no black bars. Movies and story scenes keep theirs.', false, 'look'],
@@ -2463,6 +2738,7 @@ L("""    const modRows = MODS.map((m) => ({""",
       ['infhealth', 'Infinite health (F8)', 'Hotsuma takes no damage from hits, and Akujiki no longer drains him.', false, 'gameplay'],
       ['fairboss', 'Fair final boss (F9)', 'Hiruko without the hidden rules: quick seals, no parries, ground teleports only, steady lock-on, and self-destructing talismans count for TATE.', false, 'gameplay'],
       ['hdtex', 'HD texture packs (Shift+F5)', 'Loads HD replacement textures (an HD HUD, for example) from the textures folder. Nothing changes without a pack.', true, 'look'],
+      ['hdmov', 'HD movies', 'Plays upscaled story movies from the movies folder in place of the originals. Sound, subtitles and skipping stay as they are. Nothing changes without the movies.', true, 'look'],
       ['dumptex', 'Save textures (pack makers)', 'Saves every texture the game uses to textures/SLUS-20459/dumps to make an HD pack from. Slows the game: leave it off to play.', false, 'look'],
       ['nohunger', 'No sword hunger (Shift+F7)', 'Akujiki no longer drains your health when it has not killed for a while.', false, 'gameplay'],
       ['noscarf', 'Remove scarf (Shift+F8)', 'Hotsuma without his scarf.', false, 'look'],
@@ -2496,6 +2772,40 @@ L("""      tabPerf: s.tab === 'perf',""",
       doUpdate: () => { if (this.state.updBusy >= 0 || !this.host) return; this.setState({ updBusy: 0 }); this.host.postMessage('update\\nurl=' + this.state.updUrl); },""")
 
 template = template[:logic_start] + logic + template[logic_end:]
+
+# ---- LOCAL PATCH (co-op side select board)
+template = must_replace(template, '@media (prefers-reduced-motion:reduce)',
+    '.coopboard{margin:4px 0 10px;border:1px solid rgba(255,255,255,.18);border-radius:8px;padding:8px 10px;background:rgba(255,255,255,.03)}'
+    '.cbhead{display:grid;grid-template-columns:1fr 1.3fr 1fr;align-items:center;text-align:center;margin-bottom:6px;font-size:12px;letter-spacing:.08em}'
+    '.cbhead span{opacity:.7}.cbrow{display:grid;grid-template-columns:1fr 1.3fr 1fr;align-items:center;min-height:34px}'
+    '.cbcell{display:flex;justify-content:center;align-items:center}.cbcell.mid{gap:8px}'
+    '.cbchip{padding:5px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.35);font-size:12px;white-space:nowrap}'
+    '.cbchip.on1,.cbchip.on2{background:#fff;color:#000;font-weight:600}.cbchip.ghost{opacity:.25;border-style:dashed}'
+    '.cbarr{background:none;border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:5px;width:26px;height:24px;cursor:pointer;font-size:11px}'
+    '.cbarr:hover{background:rgba(255,255,255,.15)}.cbnote{margin-top:6px;font-size:12px;opacity:.8;text-align:center}'
+    # (2026-12-02) the new board: presets, summary, a row per device with a 3-way switch
+    '.cbhead2{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:12px;letter-spacing:.12em}'
+    '.cbhead2 span{opacity:.6;margin-left:auto;letter-spacing:.04em;white-space:nowrap}'
+    '.cbpre{flex:0 0 auto!important;width:auto!important;display:flex!important}.cbpre .seg{flex:0 0 auto!important;padding:0 14px;font-size:13px;white-space:nowrap;height:30px}'
+    '.cbsum{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}'
+    '.cbp{border:1px solid rgba(255,255,255,.22);border-radius:6px;padding:7px 10px;display:flex;flex-direction:column;gap:2px}'
+    '.cbp b{font-size:11px;letter-spacing:.14em;opacity:.75}.cbp span{font-size:13px}'
+    '.cbp.warn{border-color:#b33;background:rgba(180,40,40,.12)}.cbp.warn span{color:#f0a0a0}'
+    '.cbdev{display:flex;align-items:center;gap:12px;padding:6px 0;border-top:1px solid rgba(255,255,255,.08)}'
+    '.cbname{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0}.cbname i{font-style:normal;font-size:18px;width:24px;text-align:center}'
+    '.cbname b{display:block;font-size:14px}.cbname span{display:block;font-size:12px;opacity:.7}.cbname span.dim{opacity:.4}'
+    '.cbdev{flex-wrap:nowrap}.cbseg{flex:0 0 300px!important;width:300px!important;display:flex!important}'
+    '.cbseg .seg{flex:1 1 0!important;padding:0 6px;font-size:13px;height:30px;white-space:nowrap}'
+    '.cb2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}'
+    '.cbcard{border:1px solid rgba(255,255,255,.2);border-radius:8px;padding:12px 10px 14px;text-align:center;background:rgba(255,255,255,.03)}'
+    '.cbpl{display:block;font-size:12px;letter-spacing:.16em;opacity:.75;margin-bottom:8px}'
+    '.cbpick{display:flex;align-items:center;justify-content:space-between;gap:8px}'
+    '.cbmid{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0}'
+    '.cbmid i{font-style:normal;font-size:30px;line-height:1.2}.cbmid b{font-size:16px}.cbmid span{font-size:12px;opacity:.7}.cbmid span.dim{opacity:.4}'
+    '.cbarr2{flex:0 0 auto;width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,.3);background:none;color:#fff;cursor:pointer;font-size:13px}'
+    '.cbarr2:hover{background:rgba(255,255,255,.15)}'
+    '@media (max-width:520px){.cb2{grid-template-columns:1fr}}'
+    '@media (prefers-reduced-motion:reduce)')
 
 # ---- LOCAL PATCH: monochrome theme (black, greys and white; 2026-11-14). The red accents become white everywhere
 # (CSS, inline styles, the page's own code); the light panels and controls are turned dark by the rules below, and a
@@ -2584,6 +2894,17 @@ for _uid, _res in manifest.items():
         _res['data'] = base64.b64encode(_buf.getvalue()).decode()
 print('pictures as WebP: %d KB smaller' % (_webp_saved // 1024))
 set_block('manifest', json.dumps(manifest, separators=(',', ':')))
+# LOCAL PATCH (2026-12-02, user: local co-op out of the Mod Menu): the Local Co-op screen and the Online screen are
+# dialogs of their own, before the Game File box; their buttons on the main screen after the Game File button
+_gi = template.index('<sc-if value="{{showGame}}"')
+template = template[:_gi] + COOP_BLOCK + ONLINE_BOX + template[_gi:]
+template = must_replace(template,
+                        '<button class="btn {{gameBtnCls}}" sc-camel-on-click="{{openGame}}"><span class="lab">{{gameBtnLabel}}</span></button>',
+                        '<button class="btn {{gameBtnCls}}" sc-camel-on-click="{{openGame}}"><span class="lab">{{gameBtnLabel}}</span></button>\n'
+                        '        <button class="btn" sc-camel-on-click="{{openCoop}}"><span class="lab">Local Co-op</span></button>\n'
+                        '        <button class="btn" sc-camel-on-click="{{openOnline}}"><span class="lab">Online</span></button>')
+_mi = template.index('@media (prefers-reduced-motion:reduce)')
+template = template[:_mi] + ONLINE_CSS + template[_mi:]
 # LOCAL PATCH (fit the page, player report 2026-11-24 "the UI scales oddly, I can't see the whole menu"): when the
 # view is smaller than the 1000 x 640 design (a high-DPI laptop, a host zoom that came out wrong), the page shrinks itself
 # to fit, so the bottom buttons (Save settings, Low-end PC) are never cut off. At the normal size the zoom stays 1.

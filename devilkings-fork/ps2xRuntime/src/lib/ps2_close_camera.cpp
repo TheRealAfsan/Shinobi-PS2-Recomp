@@ -1,3 +1,4 @@
+#include "runtime/ps2_netstate.h"
 // LOCAL PATCH (mod): the close-up, over-the-shoulder camera. Settings [game] close_camera (the launcher's Display tab,
 // F3 in game).
 //
@@ -18,6 +19,7 @@
 #include <cstring>
 
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_netplay_mode.h"
 
 namespace
 {
@@ -28,6 +30,7 @@ namespace
 
     float g_amount = 0.0f;     // 0 = the game's camera, 1 = fully close
     float g_usual = 0.0f;      // the game's usual camera distance (follows the longest recent distance slowly)
+    float g_usualP2 = 0.0f;    // the same for player 2's camera (co-op: the game's camera runs again for player 2)
     std::chrono::steady_clock::time_point g_last{};
 
     // The points as the game had them, put back after SetLookAt.
@@ -62,6 +65,8 @@ void ps2xCloseCameraApply(uint8_t *rdram, uint32_t eyeAddress, uint32_t watchAdd
     }
     const auto now = std::chrono::steady_clock::now();
     float dt = g_last.time_since_epoch().count() ? std::chrono::duration<float>(now - g_last).count() : 0.0f;
+    if (ps2x::deterministic())
+        dt = 1001.0f / 60000.0f; // (netplay M2) one frame per frame: the camera eases the same on every PC
     g_last = now;
     dt = std::clamp(dt, 0.0f, 0.1f);
     const float target = s_on ? 1.0f : 0.0f;
@@ -79,12 +84,14 @@ void ps2xCloseCameraApply(uint8_t *rdram, uint32_t eyeAddress, uint32_t watchAdd
     if (dist < 1e-3f || flat < 1e-3f)
         return;
     // The usual distance: jumps up to a longer one, creeps down (over ~10 s) to a shorter one.
-    g_usual = dist > g_usual ? dist : g_usual + (dist - g_usual) * std::min(1.0f, dt * 0.1f);
+    extern bool ps2xCoopCameraRunIsP2(); // ps2_coop.cpp
+    float &usual = ps2xCoopCameraRunIsP2() ? g_usualP2 : g_usual;
+    usual = dist > usual ? dist : usual + (dist - usual) * std::min(1.0f, dt * 0.1f);
     if (g_amount <= 0.0f)
         return;
     // Fade out when the game has already brought the camera in (lock-on): full effect at 85% of the usual distance or
     // more, none at 60% or less.
-    const float zoomed = std::clamp((dist / std::max(g_usual, 1e-3f) - 0.60f) / 0.25f, 0.0f, 1.0f);
+    const float zoomed = std::clamp((dist / std::max(usual, 1e-3f) - 0.60f) / 0.25f, 0.0f, 1.0f);
     const float ease = g_amount * g_amount * (3.0f - 2.0f * g_amount);
     const float k = ease * zoomed;
     if (k <= 0.0f)
@@ -116,3 +123,13 @@ void ps2xCloseCameraRestore(uint8_t *rdram)
     writePoint(rdram, g_eyeAddress, g_eye);
     writePoint(rdram, g_watchAddress, g_watch);
 }
+
+// (netplay resync / join)
+PS2X_NETSTATE(g_amount);
+PS2X_NETSTATE(g_usual);
+PS2X_NETSTATE(g_usualP2);
+PS2X_NETSTATE(g_saved);
+PS2X_NETSTATE(g_eyeAddress);
+PS2X_NETSTATE(g_watchAddress);
+PS2X_NETSTATE(g_eye);
+PS2X_NETSTATE(g_watch);

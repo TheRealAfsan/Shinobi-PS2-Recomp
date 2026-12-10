@@ -88,7 +88,7 @@ namespace launcher::pack
         if (r.get<uint32_t>() != 1)
             return {};
         const uint32_t count = r.get<uint32_t>();
-        if (!r.ok || count == 0 || count > 64)
+        if (!r.ok || count == 0 || count > 512) /* (2026-12-02: was 64; the co-op pack adds the online viewer and its DLLs) */
             return {};
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -130,7 +130,7 @@ namespace launcher::pack
         if (r.get<uint32_t>() != 1)
             return "The game program package is from a newer version: download the latest release.";
         const uint32_t count = r.get<uint32_t>();
-        if (!r.ok || count == 0 || count > 64)
+        if (!r.ok || count == 0 || count > 512) /* (2026-12-02: was 64; the co-op pack adds the online viewer and its DLLs) */
             return "The game program package is damaged.";
         std::vector<Entry> entries(count);
         uint64_t total = 0;

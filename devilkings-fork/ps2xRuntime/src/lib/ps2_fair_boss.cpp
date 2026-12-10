@@ -1,3 +1,4 @@
+#include "runtime/ps2_netstate.h"
 // LOCAL PATCH (mod): Fair final boss. [game] fair_final_boss (Mod Menu). The hooks live in the runner's copies of
 // Hiruko's (CEc380) and the talismans' (CEc225) code, added by scripts/runner_patches.py section 10; this file holds
 // their switch and the helpers they call. What each hook changes, and why, is in reference/hiruko_boss.md:
@@ -12,6 +13,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_netplay_mode.h"
 
 #include <algorithm>
 #include <cstring>
@@ -29,8 +31,7 @@ namespace
 
     int64_t nowMs()
     {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-            .count();
+        return ps2x::gameMs(); // (netplay M2: the frame clock in netplay mode)
     }
 }
 
@@ -102,3 +103,5 @@ void ps2xFinalBossHealth(uint8_t *rdram, uint32_t boss)
     std::memcpy(rdram + p, &reduced, 4u);
     std::fprintf(stderr, "[fair-boss] final boss health %d -> %d (%d %%)\n", hp, reduced, percent);
 }
+
+PS2X_NETSTATE(g_hirukoSeenMs); // (netplay resync / join)

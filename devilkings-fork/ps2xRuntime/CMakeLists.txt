@@ -822,6 +822,10 @@ if(WIN32 AND NOT PS2X_IS_VITA)
         windowsapp shinobi-chdr) # LOCAL PATCH: Windows.Data.Pdf for the manual (launcher_manual.cpp); shinobi-chdr for .chd images
     if(MSVC)
         target_compile_options(ShinobiLauncher PRIVATE /utf-8)
+        # LOCAL PATCH (v0.8.1): the launcher is a menu, so build it for size. /DEBUG turns the linker's
+        # unused-code removal off by default; switch it back on (the game exe is untouched).
+        target_compile_options(ShinobiLauncher PRIVATE $<$<CONFIG:Release>:/O1 /Gw>)
+        target_link_options(ShinobiLauncher PRIVATE $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
     endif()
     # The older raylib launcher stays buildable for comparison.
     add_executable(ShinobiLauncherClassic WIN32 EXCLUDE_FROM_ALL
@@ -844,9 +848,4 @@ if(WIN32 AND TARGET juice-static)
     target_link_libraries(ShinobiNetTest PRIVATE juice-static)
     target_compile_definitions(ShinobiNetTest PRIVATE JUICE_STATIC)
     target_compile_features(ShinobiNetTest PRIVATE cxx_std_20)
-    # the guest's viewer (no game files): player 2's picture from the host, this PC's pad back
-    add_executable(ShinobiOnline src/tools/online_guest.cpp src/tools/online_guest_stack.cpp src/lib/net/ps2_netplay.cpp src/lib/net/ps2_net_http.cpp src/lib/net/ps2_net_crypto.cpp)
-    target_link_libraries(ShinobiOnline PRIVATE juice-static raylib ffmpeg)
-    target_compile_definitions(ShinobiOnline PRIVATE JUICE_STATIC)
-    target_compile_features(ShinobiOnline PRIVATE cxx_std_20)
 endif()

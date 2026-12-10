@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "LibC.h"
 #include "ps2_log.h"
+#include "runtime/ps2_netstate.h"
 
 namespace ps2_stubs
 {
@@ -1080,19 +1081,31 @@ namespace ps2_stubs
         setReturnU32(ctx, 0u);
     }
 
+    // LOCAL PATCH (netplay resync / join, 2026-12-05): the game's random numbers come from our own copy of the C
+    // runtime's generator (same formula and first seed as MSVC's std::rand, so the numbers are the same as before) kept
+    // in a plain variable: the C runtime's one is hidden per host thread, so a save state could not carry it (test R0:
+    // enemies' random choices went on from the loading copy's own sequence), and nothing else in the program can move it.
+    static uint32_t s_gameRandSeed = 1u;
+    PS2X_NETSTATE(s_gameRandSeed);
+    static uint32_t gameRand15()
+    {
+        s_gameRandSeed = s_gameRandSeed * 214013u + 2531011u;
+        return (s_gameRandSeed >> 16) & 0x7FFFu;
+    }
+
     void rand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // LOCAL PATCH: PS2 newlib rand() spans 0..0x7FFFFFFF (RAND_MAX 2^31-1). Shinobi's IzRandom scales by 2^-31, so a
         // 15-bit result made GameSystem::GenerateSysDataID always 0 and Job_MakeData spun forever.
-        const uint32_t hi = static_cast<uint32_t>(std::rand()) & 0x7FFFu;
-        const uint32_t mid = static_cast<uint32_t>(std::rand()) & 0x7FFFu;
-        const uint32_t lo = static_cast<uint32_t>(std::rand()) & 0x7FFFu;
+        const uint32_t hi = gameRand15();
+        const uint32_t mid = gameRand15();
+        const uint32_t lo = gameRand15();
         setReturnS32(ctx, static_cast<int32_t>(((hi << 16) ^ (mid << 1) ^ lo) & 0x7FFFFFFFu));
     }
 
     void srand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        std::srand(getRegU32(ctx, 4));
+        s_gameRandSeed = getRegU32(ctx, 4);
         setReturnS32(ctx, 0);
     }
 

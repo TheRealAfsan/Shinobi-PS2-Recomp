@@ -1,6 +1,7 @@
 // See launcher_settings_map.h.
 #include <cctype>
 #include "launcher_settings_map.h"
+#include "../lib/net/ps2_lobby_default.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -109,11 +110,26 @@ namespace launcher
            << ",nohunger:" << b(truthy(get("game", "no_sword_hunger", "false")))
            << ",norecenter:" << b(truthy(get("game", "no_camera_recenter", "false")))
            << ",roundhud:" << b(get("video", "hud_shape", "round") != "stretched")
+           << ",coop:" << b(truthy(get("coop", "enabled", "false")))
+           << ",cooptb:" << b(get("coop", "split", "vertical") == "horizontal")
+           << ",p2pad:" << b(get("coop", "p2_input", "keyboard") == "pad2")
+           << ",p2kb:" << b(get("coop", "p2_input", "keyboard") == "keyboard_shared")
+           << ",coopdev:" << jsonString(get("coop", "devices", "pad1:p1,kb1:p2"))
+           << ",coopperf:" << jsonString(get("coop", "performance", "auto"))
+           << ",coopresp:" << jsonString(get("coop", "respawn", "10"))
+           << ",lobby:" << jsonString([&]() { // (the built-in lobby when none is set, src/lib/net/ps2_lobby_default.h)
+                  const std::string l = get("online", "lobby", "");
+                  return l.empty() ? std::string(PS2X_DEFAULT_LOBBY) : l;
+              }())
+           << ",opub:" << b(truthy(get("online", "public", "true")))
+           << ",oname:" << jsonString(get("online", "name", ""))
+           << ",octl:" << jsonString(get("online", "controls", "any")) // (2026-12-05) online control scheme
            << ",unlockall:" << b(truthy(get("game", "unlock_all", "false")))
            << ",fairboss:" << b(truthy(get("game", "fair_final_boss", "true")))
            << ",bosshp:'" << get("game", "final_boss_health", "50") << "'"
            << ",infhealth:" << b(truthy(get("game", "infinite_health", "false")))
            << ",hdtex:" << b(truthy(get("video", "hd_textures", "true")))
+           << ",hdmov:" << b(truthy(get("video", "hd_movies", "true"))) // LOCAL PATCH (HD movies, GitHub #31)
            << ",dumptex:" << b(truthy(get("video", "dump_textures", "false")))
            << ",fg:" << b(truthy(get("video", "frame_generation", "false")))
            << ",lowlat:" << b(truthy(get("video", "low_latency", "true")))
@@ -208,11 +224,35 @@ namespace launcher
             set("game", "no_sword_hunger", b(get("nohunger", "0") == "1"));
             set("game", "no_camera_recenter", b(get("norecenter", "0") == "1"));
             set("video", "hud_shape", get("roundhud", "1") == "1" ? "round" : "stretched");
+            // LOCAL PATCH (co-op): 2 players, split left / right (vertical) or top / bottom (horizontal), player 2's input.
+            set("coop", "enabled", b(get("coop", "0") == "1"));
+            set("coop", "split", get("cooptb", "0") == "1" ? "horizontal" : "vertical");
+            set("coop", "p2_input", get("p2pad", "0") == "1" ? "pad2" : get("p2kb", "0") == "1" ? "keyboard_shared" : "keyboard");
+            // LOCAL PATCH (co-op side select): which device plays for whom, "pad1:p1,kb1:p2,kb2:,pad2:".
+            set("coop", "devices", get("coopdev", "pad1:p1,kb1:p2"));
+            // LOCAL PATCH (online co-op): hosting only for the one start the Online card's "Host online" asks for
+            // (online=1 comes with that start only), so a normal Play never hosts by accident.
+            set("online", "mode", get("online", "0") == "1" ? "host" : "");
+            if (v.count("lobby"))
+                set("online", "lobby", get("lobby", ""));
+            // (server browser) the Online card's "List my room publicly" and "Your name"
+            set("online", "public", b(get("opub", "0") == "1"));
+            if (v.count("oname"))
+                set("online", "name", get("oname", ""));
+            if (v.count("octl"))
+                set("online", "controls", get("octl", "any"));
+            {
+                const std::string perf = get("coopperf", "auto");
+                set("coop", "performance", (perf == "smooth" || perf == "steady") ? perf : std::string("auto"));
+                const std::string resp = get("coopresp", "10"); // (2026-12-02: co-op respawn 10 / 30 / off)
+                set("coop", "respawn", (resp == "30" || resp == "off") ? resp : std::string("10"));
+            }
             set("game", "unlock_all", b(get("unlockall", "0") == "1"));
             set("game", "fair_final_boss", b(get("fairboss", "1") == "1"));
             set("game", "final_boss_health", get("bosshp", "50"));
             set("game", "infinite_health", b(get("infhealth", "0") == "1"));
             set("video", "hd_textures", b(get("hdtex", "1") == "1"));
+            set("video", "hd_movies", b(get("hdmov", "1") == "1")); // LOCAL PATCH (HD movies, GitHub #31)
             set("video", "dump_textures", b(get("dumptex", "0") == "1"));
             set("video", "frame_generation", b(get("fg", "0") == "1"));
             set("video", "low_latency", b(get("lowlat", "1") == "1"));

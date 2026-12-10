@@ -14,9 +14,21 @@
 
 // LOCAL PATCH (GitHub issue #20): a bound key or mouse button (codes from 1000 are mouse buttons, ps2_settings.cpp).
 bool ps2xInGameplay(); // ps2_hud_mod.cpp
+int ps2xCoopInputMode(); // ps2_coop.cpp
+uint32_t ps2xCoopPortMask(int port); // ps2_coop.cpp
 bool ps2xMoviePlaying(uint32_t &width, uint32_t &height); // Kernel/Stubs/MPEG.cpp
+// LOCAL PATCH (co-op, both players on one keyboard): while player 1's keys are read, the arrows and the number pad
+// belong to player 2 and count as up.
+static bool g_ps2xKeysForP2Blocked = false;
+static bool ps2xIsP2SideKey(int code)
+{
+    return code == KEY_UP || code == KEY_DOWN || code == KEY_LEFT || code == KEY_RIGHT ||
+           (code >= KEY_KP_0 && code <= KEY_KP_EQUAL);
+}
 static bool ps2xInputDown(int code)
 {
+    if (g_ps2xKeysForP2Blocked && ps2xIsP2SideKey(code))
+        return false;
     return code >= 1000 ? IsMouseButtonDown(code - 1000) : IsKeyDown(code);
 }
 extern std::atomic<bool> g_ps2MouseLookActive; // Pad.cpp, set by the window loop (ps2_runtime.cpp)
@@ -61,8 +73,22 @@ namespace
     constexpr uint16_t PAD_L2 = 0x0100u;
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
+    // LOCAL PATCH (co-op, PS2X_COOP_P2=1 / ps2_coop.cpp): player 1 (port 0) has the controller, player 2 (port 1) the keyboard
+    // and mouse. Without co-op every port gets all of them, as before.
+    // [coop] p2_input = keyboard: player 1 every controller, player 2 the keyboard and mouse; = pad2: player 1 the first
+    // controller (and the keyboard), player 2 the second controller.
+    // Co-op: each player reads only the devices given to them (ps2_coop.cpp ps2xCoopPortMask: bits 0..3 controllers 1..4,
+    // 8 keyboard layout 1 = the usual keys + mouse, 9 keyboard layout 2 = arrows + number pad).
+    const uint32_t coopMask = ps2xCoopPortMask(port);
+    const bool coopOn = coopMask != ~0u;
+    const uint32_t otherMask = coopOn ? ps2xCoopPortMask(port == 0 ? 1 : 0) : 0u;
+    const bool readController = !coopOn || (coopMask & 0xFu) != 0u;
+    const bool readKeyboard = !coopOn || (coopMask & (1u << 8)) != 0u;
+    const bool readKeyboard2 = coopOn && (coopMask & (1u << 9)) != 0u;
+    // the arrows and number pad belong to whoever has layout 2
+    g_ps2xKeysForP2Blocked = coopOn && readKeyboard && (otherMask & (1u << 9)) != 0u;
     if (!data || size < 32)
         return false;
 
@@ -72,6 +98,18 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[2] = 0xFF;
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+
+    // LOCAL PATCH (online co-op): hosting online, player 2's port is the guest's pad (src/lib/net/ps2_netplay_game.cpp)
+    {
+        extern bool ps2xNetPad(int, uint8_t *);
+        if (ps2xNetPad(port, data))
+        {
+            extern std::atomic<int> g_coopP2CamX, g_coopP2CamY;
+            g_coopP2CamX.store(data[4], std::memory_order_relaxed);
+            g_coopP2CamY.store(data[5], std::memory_order_relaxed);
+            return true;
+        }
+    }
 
     uint16_t btns = 0xFFFFu;
     // LOCAL PATCH: GLFW only reports a joystick as a gamepad when it has a mapping, and older tables lack the
@@ -142,7 +180,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         return true;
     }
 
-    if (useGamepad)
+    if (useGamepad && readController)
     {
         // LOCAL PATCH: every connected controller is read, not only the chosen one. Steam Input, the EA app and similar tools
         // can take the real DualSense / Xbox pad and hand its input to a virtual controller with another number, so the pad
@@ -187,8 +225,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         // LOCAL PATCH (controller remapping, GitHub issue #5): the controller's own buttons are gathered first (same bit
         // layout as the pad report, set = held), then [controls] pad_<button> decides which game button each one presses.
         uint16_t phys = 0u;
-        for (int pad : s_pads)
+        for (size_t padIndex = 0; padIndex < s_pads.size(); ++padIndex)
         {
+            const int pad = s_pads[padIndex];
+            if (coopOn && (padIndex > 3u || (coopMask & (1u << padIndex)) == 0u))
+                continue; // co-op: another player's controller
             for (const auto &[button, bit] : kButtons)
                 if (IsGamepadButtonDown(pad, button))
                     phys |= bit;
@@ -215,7 +256,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         // Bluetooth the usual controller APIs stop seeing it once haptics start, so this keeps it working.
         {
             Ps2xDualSenseInput ds{};
-            if (::ps2xDualSenseRead(ds))
+            if ((!coopOn || (coopMask & 1u) != 0u) && ::ps2xDualSenseRead(ds))
             {
                 const bool hatUp = ds.hat == 7 || ds.hat == 0 || ds.hat == 1;
                 const bool hatRight = ds.hat >= 1 && ds.hat <= 3;
@@ -303,6 +344,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         stick(lx, ly, data[6], data[7]);
         stick(rx, ry, data[4], data[5]);
     }
+    // LOCAL PATCH (co-op): the keyboard / mouse code below always runs (it also hands mouse state to the window thread
+    // each frame); for player 1 in co-op its effect is taken back afterwards.
+    const uint16_t coopBtnsBefore = btns;
+    uint8_t coopSticksBefore[4];
+    std::memcpy(coopSticksBefore, data + 4, 4);
     // LOCAL PATCH: the keyboard works alongside a connected controller too (it used to be ignored while one was plugged in).
     if (!ps2x::settings::inputBlocked())
     {
@@ -526,6 +572,40 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         }
     }
 
+    if (!readKeyboard)
+    {
+        btns = coopBtnsBefore;
+        std::memcpy(data + 4, coopSticksBefore, 4);
+    }
+    g_ps2xKeysForP2Blocked = false;
+    if (readKeyboard2 && !ps2x::settings::inputBlocked())
+    {
+        // Player 2 on the right of the keyboard: arrows move; Num4 sword, Num8 shuriken, Num6 jump, Num2 dash, Num0
+        // ninjutsu, Num5 lock-on, Num. camera reset, Num+ next ninjutsu, Num- next target, Num Enter start, Num1 / Num3
+        // camera left / right, Num7 / Num9 camera up / down.
+        static const std::pair<int, uint16_t> kP2Keys[] = {
+            {KEY_KP_4, PAD_SQUARE}, {KEY_KP_8, PAD_TRIANGLE}, {KEY_KP_6, PAD_CROSS}, {KEY_KP_2, PAD_CIRCLE},
+            {KEY_KP_0, PAD_L2},     {KEY_KP_5, PAD_R1},       {KEY_KP_DECIMAL, PAD_L1}, {KEY_KP_ADD, PAD_RIGHT},
+            {KEY_KP_SUBTRACT, PAD_R2}, {KEY_KP_ENTER, PAD_START}};
+        for (const auto &[key, bit] : kP2Keys)
+            if (IsKeyDown(key))
+                clearBit(bit);
+        const int mx = (IsKeyDown(KEY_RIGHT) ? 1 : 0) - (IsKeyDown(KEY_LEFT) ? 1 : 0);
+        const int my = (IsKeyDown(KEY_DOWN) ? 1 : 0) - (IsKeyDown(KEY_UP) ? 1 : 0);
+        if (mx != 0 || my != 0)
+        {
+            const float scale = (mx != 0 && my != 0) ? 0.7071f : 1.0f;
+            data[6] = static_cast<uint8_t>(std::clamp(128.0f + mx * scale * 127.0f, 0.0f, 255.0f));
+            data[7] = static_cast<uint8_t>(std::clamp(128.0f + my * scale * 127.0f, 0.0f, 255.0f));
+        }
+        const int cx = (IsKeyDown(KEY_KP_3) ? 1 : 0) - (IsKeyDown(KEY_KP_1) ? 1 : 0);
+        const int cy = (IsKeyDown(KEY_KP_9) ? 1 : 0) - (IsKeyDown(KEY_KP_7) ? 1 : 0);
+        if (cx != 0)
+            data[4] = cx < 0 ? 0u : 255u;
+        if (cy != 0)
+            data[5] = cy < 0 ? 0u : 255u;
+    }
+
     // LOCAL PATCH (GitHub issue #4): invert the camera (right stick, camera keys and mouse alike).
     {
         const auto flip = [](uint8_t v) { return static_cast<uint8_t>(std::clamp(256 - static_cast<int>(v), 0, 255)); };
@@ -537,5 +617,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
+    if (port == 1) // LOCAL PATCH (co-op): player 2's camera stick, for player 2's camera (ps2_coop.cpp)
+    {
+        extern std::atomic<int> g_coopP2CamX, g_coopP2CamY;
+        g_coopP2CamX.store(data[4], std::memory_order_relaxed);
+        g_coopP2CamY.store(data[5], std::memory_order_relaxed);
+    }
     return true;
 }

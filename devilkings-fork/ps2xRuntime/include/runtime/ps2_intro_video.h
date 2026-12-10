@@ -18,7 +18,8 @@ namespace ps2x::intro
     public:
         ~Video();
         // Opens the file, decodes the whole sound track (16-bit stereo 48 kHz) and starts decoding pictures ahead.
-        static std::unique_ptr<Video> open(const std::string &path);
+        // withAudio false: pictures only (HD movies: the game plays its own sound).
+        static std::unique_ptr<Video> open(const std::string &path, bool withAudio = true);
 
         [[nodiscard]] uint32_t width() const { return m_width; }
         [[nodiscard]] uint32_t height() const { return m_height; }

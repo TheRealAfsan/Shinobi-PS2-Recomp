@@ -158,6 +158,7 @@ namespace ps2x::savestate
             m_failed = true;
         }
         [[nodiscard]] bool failed() const { return m_failed; }
+        [[nodiscard]] bool atEnd() const { return m_pos >= m_size; }
         [[nodiscard]] const std::string &error() const { return m_error; }
 
     private:
@@ -173,6 +174,9 @@ namespace ps2x::savestate
     void requestLoad(int slot);
     // Called by EeScheduler::run() at the top of every loop iteration (cheap when nothing is requested).
     void servicePending(PS2Runtime &runtime);
+    // (netplay resync) the whole machine as bytes now / back from them now; false (why) when not at a clean point.
+    bool captureNow(PS2Runtime &runtime, std::vector<uint8_t> &out, std::string &why);
+    bool restoreNow(PS2Runtime &runtime, const std::vector<uint8_t> &bytes, std::string &why);
     // The last result, for the on-screen message: "Saved to slot 1", "Load failed: ...". Empty when none is new.
     std::string takeStatus();
     // Three slots for players (Ctrl+1/2/3, the pause menu); Ctrl+F1 / F2 and the menu buttons use the current one.

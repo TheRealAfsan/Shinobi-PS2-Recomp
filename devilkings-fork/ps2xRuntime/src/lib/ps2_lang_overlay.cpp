@@ -23,6 +23,7 @@
 //            English cutscene dubs, because the European subtitles are timed to them (5 scenes have other lines).
 // Movie audio: HySfdPlayer::setSoundChannel (hook in scripts/runner_patches.py) asks ps2xLangMovieChannel.
 
+#include "runtime/ps2_fmv_replace.h"
 #include "runtime/ps2_settings.h"
 
 #include <algorithm>
@@ -604,6 +605,7 @@ int ps2xLangMovieChannel(int requested)
 // (PS2X_AUDIO_DUMP): it matches the movie's Italian track sample for sample.
 int ps2xLangMovieTrack(const char *path, int requested)
 {
+    ps2x::fmv::noteMovieStart(path); // LOCAL PATCH (HD movies, GitHub #31): every movie starts here
     g.movieTracks = 0;
     if (!g.active || !g.euMode || !path)
         return requested;

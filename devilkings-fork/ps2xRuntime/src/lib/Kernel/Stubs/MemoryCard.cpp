@@ -1,3 +1,5 @@
+#include "runtime/ps2_netplay_mode.h"
+#include "runtime/ps2_netstate.h"
 #include "Common.h"
 #include "MemoryCard.h"
 
@@ -90,6 +92,43 @@ namespace ps2_stubs
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
+
+        // LOCAL PATCH (netplay resync / join, 2026-12-05): the card's command state travels with a netplay save state
+        // (runtime/ps2_netstate.h): the game polls the card now and then, and a loaded game must see the same answer
+        // pending. (Open card files are not carried: the game has none open between saves.)
+        PS2X_NETSTATE(g_mcNextFd);
+        PS2X_NETSTATE(g_mcLastCmd);
+        PS2X_NETSTATE(g_mcCommandPending);
+        PS2X_NETSTATE(g_mcLastResult);
+        PS2X_NETSTATE(g_cvMcFileCursor);
+        static const bool s_netstateMcPorts = ::ps2x::netstate::addCustom(
+            PS2X_NETSTATE_KEY(g_mcPorts),
+            [](std::vector<uint8_t> &o) {
+                for (const McPortState &p : g_mcPorts)
+                {
+                    o.push_back(p.formatted ? 1u : 0u);
+                    const uint16_t n = static_cast<uint16_t>(std::min<size_t>(p.currentDir.size(), 1024u));
+                    o.push_back(static_cast<uint8_t>(n & 0xFFu));
+                    o.push_back(static_cast<uint8_t>(n >> 8));
+                    o.insert(o.end(), p.currentDir.begin(), p.currentDir.begin() + n);
+                }
+            },
+            [](const uint8_t *p, size_t size) {
+                size_t at = 0;
+                for (McPortState &port : g_mcPorts)
+                {
+                    if (at + 3u > size)
+                        break;
+                    port.formatted = p[at] != 0u;
+                    const size_t n = p[at + 1] | (static_cast<size_t>(p[at + 2]) << 8);
+                    at += 3u;
+                    if (at + n > size)
+                        break;
+                    port.currentDir.assign(reinterpret_cast<const char *>(p + at), n);
+                    at += n;
+                }
+            },
+            [] { g_mcPorts = {}; });
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
         constexpr int32_t kCvMcConfigFileBytes = 0x34;
@@ -254,15 +293,14 @@ namespace ps2_stubs
 
         bool localtimeSafeMc(const std::time_t *value, std::tm *out)
         {
-#ifdef _WIN32
-            return localtime_s(out, value) == 0;
-#else
-            return localtime_r(value, out) != nullptr;
-#endif
+            return ps2x::gameLocalTime(*value, *out); // LOCAL PATCH (netplay R1): UTC in netplay mode
         }
 
         std::time_t fileTimeToTimeTMc(std::filesystem::file_time_type value)
         {
+            // LOCAL PATCH (netplay R1): the save files' dates differ between PCs (copied cards); one fixed date instead.
+            if (ps2x::deterministic())
+                return ps2x::netClockNow() - static_cast<std::time_t>(ps2x::netTick.load() * 1001u / 60000u);
             const auto systemTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
                 value - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
             return std::chrono::system_clock::to_time_t(systemTime);
@@ -764,7 +802,7 @@ namespace ps2_stubs
                     if (std::filesystem::exists(hostDir, ec) && !ec &&
                         std::filesystem::is_directory(hostDir, ec))
                     {
-                        const std::time_t now = std::time(nullptr);
+                        const std::time_t now = ps2x::deterministic() ? ps2x::netClockNow() : std::time(nullptr);
                         auto appendSpecial = [&](const std::string &name)
                         {
                             if (!wildcardMatch(pattern, name))

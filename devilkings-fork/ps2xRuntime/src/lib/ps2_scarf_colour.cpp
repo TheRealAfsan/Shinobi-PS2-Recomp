@@ -398,6 +398,10 @@ static void recolourTexture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
 // game thread, before the scarf's texture is set.
 void ps2xScarfColourHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t muffler)
 {
+    // LOCAL PATCH (co-op): player 2's scarf has its own (green) texture: the colour setting is player 1's.
+    extern uint32_t g_coopP2;
+    if (g_coopP2 && rd32(rdram, g_coopP2 + 0x6C4u) == muffler)
+        return;
     recolourTexture(rdram, ctx, runtime, scarf(), rd32(rdram, muffler + 0xC4u), ps2x::settings::get("game", "scarf_color"));
 }
 

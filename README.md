@@ -2,6 +2,11 @@
 
 [![Verified developer on RecompStore](https://recompstore.com/assets/press/verified-dark.svg)](https://recompstore.com/dev/therealafsan)
 
+**v0.8: 2-player co-op.** Play the whole game with a friend: **split screen** on one PC (left/right or top/bottom, player 2 in a green scarf with their own camera and HUD, respawns, double TATE), or **online**, with each player running their own game on their own PC in lockstep. Create a room and share the code, join from the open rooms list, or press **Find a player** for **Quick Match**. Free, no accounts. Also: **HD movies** (upscaled story movies, separate download), a faster game on older CPUs (sound processor on its own thread, a new AVX program for CPUs without AVX2) and more fixes. **[Download v0.8.0](https://github.com/TheRealAfsan/Shinobi-PS2-Recomp/releases/latest)** · [What's new](https://github.com/TheRealAfsan/Shinobi-PS2-Recomp/releases/tag/v0.8.0)
+
+<table><tr><td width="50%" align="center"><img src="docs/screenshots/v0.8/coop-split.jpg"><br><sub>Local co-op: two Hotsumas, split screen.</sub></td><td width="50%" align="center"><img src="docs/screenshots/v0.8/coop-top-bottom.jpg"><br><sub>Or top and bottom.</sub></td></tr>
+<tr><td width="50%" align="center"><img src="docs/screenshots/v0.8/online-two-pcs.jpg"><br><sub>Online: the same moment on two different PCs.</sub></td><td width="50%" align="center"><img src="docs/screenshots/v0.8/online-launcher.jpg"><br><sub>Host, join with a code, open rooms or Quick Match.</sub></td></tr></table>
+
 **v0.7.4:** the launcher accepts `.chd` disc images (made with `chdman createdvd` or `createcd`) as well as .iso / .bin / .img, thanks to FictionHub (#27). **[Download v0.7.4](https://github.com/TheRealAfsan/Shinobi-PS2-Recomp/releases/latest)**
 
 **v0.7.3:** boss health bar fixed in widescreen (#24), subtitles on by default, Italian / French / German / Spanish subtitles now show in the story movies, the options screen keeps its layout in every language, and "avutil-59.dll was not found" is fixed (the launcher puts back any game file that was removed, for example by an antivirus). **[Download v0.7.3](https://github.com/TheRealAfsan/Shinobi-PS2-Recomp/releases/latest)**

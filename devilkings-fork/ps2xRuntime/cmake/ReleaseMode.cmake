@@ -22,6 +22,18 @@ else()
     set(PS2X_CLANG_ARCH_FLAG "/arch:AVX2")
 endif()
 
+# LOCAL PATCH (netplay M1, 2026-12-04): the AVX2 and SSE4 programs rounded floats differently (/fp:fast lets MSVC fuse
+# multiply + add into FMA under AVX2 and reorder sums), so two PCs on different tiers drifted apart after ~50 s of play.
+# ON: /fp:precise and no contraction everywhere, so every tier gives bit-identical results (needed for netplay).
+option(PS2X_DETERMINISTIC_FP "Same float results on every CPU tier (netplay): /fp:precise, no FMA contraction" ON)
+if(PS2X_DETERMINISTIC_FP)
+    set(PS2X_FP_FLAG "/fp:precise")
+    set(PS2X_CLANG_FP_FLAGS /fp:precise -ffp-contract=off)
+else()
+    set(PS2X_FP_FLAG "/fp:fast")
+    set(PS2X_CLANG_FP_FLAGS "")
+endif()
+
 option(PS2X_ENABLE_LTO "Whole-program optimization (/GL, /LTCG, IPO) for Release builds" OFF)
 
 function(EnableFastReleaseMode TargetName)
@@ -37,7 +49,7 @@ function(EnableFastReleaseMode TargetName)
                 /Gw # global data in COMDAT
                 /GF # string pooling
                 /Zc:inline # remove unreferenced inline
-                /fp:fast # fast math (graphics friendly)
+                ${PS2X_FP_FLAG} # /fp:precise (PS2X_DETERMINISTIC_FP) or /fp:fast
                 /DNDEBUG
                 ${PS2X_ARCH_FLAG} # AVX2, or nothing for the SSE4.1 fallback build (PS2X_BASELINE_CPU)
                 /GS- # Disable Buffer Security Check (faster)

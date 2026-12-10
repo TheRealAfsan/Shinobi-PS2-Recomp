@@ -4,6 +4,7 @@
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_netstate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -83,6 +84,17 @@ namespace ps2_stubs
         bool g_sifCmdInitialized = false;
         uint32_t g_sifGetRegLogCount = 0u;
         uint32_t g_sifSetRegLogCount = 0u;
+
+        // LOCAL PATCH (netplay resync / join, 2026-12-05): the SIF state the game set up travels with a netplay save
+        // state (runtime/ps2_netstate.h). Test R0: the DMA transfer number sceSifSetDma returns went on from the loading
+        // copy's own count (the game keeps it at 0x43bdd0: a different game memory from the first frame after a load).
+        PS2X_NETSTATE(g_nextSifDmaTransferId);
+        PS2X_NETSTATE(g_sifCmdBuffer);
+        PS2X_NETSTATE(g_sifSysCmdBuffer);
+        PS2X_NETSTATE(g_sifCmdInitialized);
+        PS2X_NETSTATE_MAP(g_sifRegs);
+        PS2X_NETSTATE_MAP(g_sifSregs);
+        PS2X_NETSTATE_MAP(g_sifCmdHandlers);
 
         constexpr uint32_t kSifRegBootStatus = 0x4u;
         constexpr uint32_t kSifRegMainAddr = 0x80000000u;

@@ -54,6 +54,12 @@
 #include <thread>
 #include <vector>
 
+#include "../lib/net/ps2_lobby_default.h"
+#include "../lib/net/ps2_net_http.h"
+#include "../lib/net/ps2_netplay.h" // (kVersion only: the online protocol this build speaks)
+
+#include <atomic>
+
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
@@ -73,6 +79,7 @@ namespace
     ComPtr<ICoreWebView2Controller> g_controller;
     ComPtr<ICoreWebView2> g_view;
     HANDLE g_gameProcess = nullptr;
+    std::filesystem::path g_onlineLog; // (2026-12-05) this online game's kept log (captures/online_logs)
     bool g_webviewMissing = false; // WebView2 could not start: the window closes and runSimple() takes over
     DWORD g_gamePid = 0;
     bool g_reportedRunning = false;
@@ -111,6 +118,17 @@ namespace
     {
         if (g_view)
             g_view->PostWebMessageAsString(message.c_str());
+    }
+
+    // (online names) at most maxBytes of UTF-8, never cutting inside a character
+    std::string utf8Cut(const std::string &s, size_t maxBytes)
+    {
+        if (s.size() <= maxBytes)
+            return s;
+        size_t cut = maxBytes;
+        while (cut > 0u && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u)
+            --cut;
+        return s.substr(0, cut);
     }
 
     // From any thread: the page gets the message on the window's own thread.
@@ -776,6 +794,132 @@ namespace
 
     // ------------------------------------------------------------------ the game process
 
+    std::string g_joinRoom; // (netplay) the next startGame joins this lobby room as player 2
+
+    // LOCAL PATCH (2026-12-05, user: "I want to see that the room is created and who is in it without launching the
+    // game"): the room screen. While this launcher hosts or has entered a room it keeps a seat there (lobby PUT
+    // /room/<ROOM>/seat every 2 s, worker src/index.js) and hands the page the room's state as lobby:<json> (both
+    // players, in game or not, whether the host's game is up). The host's seat also keeps a public room in the list.
+    // Closing / leaving: lobby-closed:<why>. Player 2's game is started by the page when the host's game is up.
+    std::string g_hostRoom, g_hostToken; // the room this launcher made (kept until Close room)
+    std::atomic<bool> g_hostRoomGone{false}; // the lobby no longer has it (expired): Create room makes a new one
+    std::mutex g_seatMutex;
+    std::string g_seatRoom, g_seatToken, g_seatRole, g_seatId, g_seatName;
+    bool g_seatPublic = true;
+    std::atomic<bool> g_quickRoom{false}; // (2026-12-09) the room came from Quick match: never in the public list
+    std::atomic<int> g_seatGen{0};
+
+    std::string lobbyBase()
+    {
+        std::string lobby = g_game.get("online", "lobby", "");
+        if (lobby.empty())
+            lobby = PS2X_DEFAULT_LOBBY;
+        while (!lobby.empty() && lobby.back() == '/')
+            lobby.pop_back();
+        return lobby;
+    }
+
+    std::string jsonEsc(const std::string &in)
+    {
+        std::string out;
+        for (const char c : in)
+            if (c == '"' || c == '\\')
+                (out += '\\') += c;
+            else if (static_cast<unsigned char>(c) >= 0x20u)
+                out += c;
+        return out;
+    }
+
+    void seatPrefs()
+    {
+        std::lock_guard lock(g_seatMutex);
+        g_seatName = g_game.get("online", "name", "");
+        g_seatPublic = g_game.get("online", "public", "true") != "false" && !g_quickRoom.load();
+    }
+
+    // the launcher is closing: player 2 leaves; the host closes the room unless its game is still running (the game keeps
+    // the room alive for a rejoin). At most 2 s.
+    void seatLeaveNow()
+    {
+        std::string room, token, role, id;
+        {
+            std::lock_guard lock(g_seatMutex);
+            room = g_seatRoom; token = g_seatToken; role = g_seatRole; id = g_seatId;
+            g_seatRoom.clear();
+        }
+        ++g_seatGen;
+        if (room.empty() || (role == "host" && g_gameProcess))
+            return;
+        ps2x::net::httpRequest("DELETE", lobbyBase() + "/room/" + room + "/seat",
+                               "{\"role\":\"" + role + "\",\"id\":\"" + jsonEsc(id) + "\"}", 2000,
+                               role == "host" ? "x-room-token: " + token + "\r\n" : std::string());
+    }
+
+    void seatStart(const std::string &room, const std::string &token, const std::string &role)
+    {
+        seatPrefs();
+        {
+            std::lock_guard lock(g_seatMutex);
+            g_seatRoom = room;
+            g_seatToken = token;
+            g_seatRole = role;
+            if (g_seatId.empty())
+            {
+                LARGE_INTEGER t{};
+                QueryPerformanceCounter(&t);
+                g_seatId = std::to_string(GetCurrentProcessId()) + "-" + std::to_string(t.QuadPart);
+            }
+        }
+        const int gen = ++g_seatGen;
+        const std::string lobby = lobbyBase();
+        std::thread([gen, lobby]() {
+            while (g_seatGen.load() == gen)
+            {
+                std::string room, token, role, id, name;
+                bool pub;
+                {
+                    std::lock_guard lock(g_seatMutex);
+                    room = g_seatRoom; token = g_seatToken; role = g_seatRole; id = g_seatId; name = g_seatName; pub = g_seatPublic;
+                }
+                if (room.empty())
+                    break;
+                const bool playing = g_gameProcess != nullptr;
+                const std::string body = "{\"role\":\"" + role + "\",\"id\":\"" + jsonEsc(id) + "\",\"name\":\"" +
+                                         jsonEsc(name.empty() ? std::string("Player") : name) + "\",\"ver\":" +
+                                         std::to_string(ps2x::net::kVersion) + ",\"playing\":" + (playing ? "true" : "false") +
+                                         ",\"public\":" + (pub ? "true" : "false") + "}";
+                const ps2x::net::HttpResult r = ps2x::net::httpRequest("PUT", lobby + "/room/" + room + "/seat", body, 6000,
+                                                                       role == "host" ? "x-room-token: " + token + "\r\n" : std::string());
+                if (g_seatGen.load() != gen)
+                    break;
+                if (r.status == 200 && !r.body.empty() && r.body[0] == '{')
+                {
+                    std::string b = r.body;
+                    b.insert(1, "\"room\":\"" + room + "\",\"role\":\"" + role + "\",\"me\":" + std::to_string(ps2x::net::kVersion) + ",");
+                    postFromThread(widen("lobby:" + b));
+                }
+                else if (r.status == 404 || r.status == 409 || r.status == 403)
+                {
+                    {
+                        std::lock_guard lock(g_seatMutex);
+                        if (g_seatGen.load() == gen)
+                            g_seatRoom.clear();
+                    }
+                    if (role == "host" && r.status != 409)
+                        g_hostRoomGone.store(true);
+                    postFromThread(r.status == 409 ? L"lobby-closed:That room already has 2 players."
+                                   : role == "host" ? L"lobby-closed:The room has expired. Create a new one."
+                                                    : L"lobby-closed:Room " + widen(room) + L" is closed (the host closed it, or the code is wrong).");
+                    break;
+                }
+                else
+                    postFromThread(L"lobby-offline:" + std::to_wstring(r.status));
+                for (int i = 0; i < 30 && g_seatGen.load() == gen; ++i) // (every 3 s: 2026-12-09, was 2 s; fewer lobby requests)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }).detach();
+    }
+
     bool startGame(std::string &error)
     {
         // LOCAL PATCH (v0.7): the studio intro video comes from the release only when it is switched on.
@@ -832,28 +976,71 @@ namespace
             error = "Game not found: " + narrow(runner.wstring());
             return false;
         }
-        if (truthy(g_mine.get("launcher", "diagnostics", "false")))
+        // (2026-12-05) online the two games run at the slower PC's pace, and the heavy recorders (profiler, IOP watch,
+        // audio dump, traces) cost the host 2-7 fps, so the other player too: online, diagnostics keeps only the logs.
+        // Every variable is set or cleared each start (they stayed set in this process after one diagnostics start).
         {
-            // Same recording as "Play Shinobi (PCSX2 GS, profile session).bat" (scripts/session_report.py reads it).
-            const char *env[][2] = {{"PS2X_PCSX2_LOG", "1"},
-                                    {"PS2X_STATS_LOG", "1"},
-                                    {"PS2X_VU1_STATS", "1"},
-                                    {"PS2X_PROFILE", "10:600:profile"},
-                                    {"PS2X_PROFILE_RAW", "captures/profile_raw.txt"},
-                                    {"PS2X_AUDIO_DUMP", "captures/audio_played.raw"},
-                                    {"PS2X_SPU2_TRACE", "1"},
-                                    {"PS2X_FRAME_TIMELINE", "1"},
-                                    {"PS2X_ADX_CHECK", "1"},
-                                    {"PS2X_IOP_WATCH", "1"},
-                                    {"PS2X_IOP_PC_STATS", "1"}}; // [iop-pc]: where the sound processor's time goes
-            for (const auto &e : env)
-                SetEnvironmentVariableA(e[0], e[1]);
+            const bool online = g_game.get("online", "mode", "") == "host" || !g_joinRoom.empty();
+            const bool diag = truthy(g_mine.get("launcher", "diagnostics", "false"));
+            const char *light[] = {"PS2X_PCSX2_LOG", "PS2X_STATS_LOG"};
+            const char *heavy[][2] = {{"PS2X_VU1_STATS", "1"}, {"PS2X_PROFILE", "10:600:profile"},
+                                      {"PS2X_PROFILE_RAW", "captures/profile_raw.txt"}, {"PS2X_AUDIO_DUMP", "captures/audio_played.raw"},
+                                      {"PS2X_SPU2_TRACE", "1"}, {"PS2X_FRAME_TIMELINE", "1"}, {"PS2X_ADX_CHECK", "1"},
+                                      {"PS2X_IOP_WATCH", "1"}, {"PS2X_IOP_PC_STATS", "1"}};
+            for (const char *k : light)
+                SetEnvironmentVariableA(k, diag ? "1" : nullptr);
+            for (const auto &e : heavy)
+                SetEnvironmentVariableA(e[0], diag && !online ? e[1] : nullptr);
         }
         std::error_code ec;
         fs::create_directories(g_gameDir / "captures", ec);
         SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-        HANDLE log = CreateFileW((g_gameDir / "captures" / "last_run.log").wstring().c_str(), GENERIC_WRITE,
+        // LOCAL PATCH (2026-12-05, user: "a log that's always recording online so GitHub can be used to see the issues"):
+        // an online game's log is kept as captures/online_logs/<date time>_<host|guest>_<room>.log (the newest 20), with
+        // a header from here; it is copied to last_run.log when the game ends. Addresses are never written (ps2_netplay.cpp).
+        g_onlineLog.clear();
+        fs::path logPath = g_gameDir / "captures" / "last_run.log";
+        std::string header;
+        {
+            const bool hostOnline = g_game.get("online", "mode", "") == "host";
+            if (hostOnline || !g_joinRoom.empty())
+            {
+                const fs::path dir = g_gameDir / "captures" / "online_logs";
+                fs::create_directories(dir, ec);
+                std::vector<fs::path> old;
+                for (const auto &e : fs::directory_iterator(dir, ec))
+                    if (e.path().extension() == ".log")
+                        old.push_back(e.path());
+                std::sort(old.begin(), old.end());
+                while (old.size() >= 20u)
+                {
+                    fs::remove(old.front(), ec);
+                    old.erase(old.begin());
+                }
+                SYSTEMTIME t{};
+                GetLocalTime(&t);
+                char stamp[40];
+                std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+                const std::string room = hostOnline ? g_hostRoom : g_joinRoom;
+                logPath = dir / (std::string(stamp) + (hostOnline ? "_host_" : "_guest_") + (room.empty() ? std::string("room") : room) + ".log");
+                g_onlineLog = logPath;
+                std::string version;
+                {
+                    std::ifstream in(g_root / "version.txt");
+                    std::getline(in, version);
+                }
+                header = "[online-log] Shinobi " + version + " | " + (hostOnline ? "host (player 1)" : "guest (player 2)") + " | room " + room +
+                         " | controls " + g_game.get("online", "controls", "any") + " | started " + stamp + "\r\n" +
+                         "[online-log] attach this file to a GitHub issue (it holds no addresses or names)\r\n";
+            }
+        }
+        HANDLE log = CreateFileW(logPath.wstring().c_str(), GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log != INVALID_HANDLE_VALUE && !header.empty())
+        {
+            DWORD written = 0;
+            WriteFile(log, header.data(), static_cast<DWORD>(header.size()), &written, nullptr);
+        }
         HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -861,6 +1048,21 @@ namespace
         si.hStdOutput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
         si.hStdError = log != INVALID_HANDLE_VALUE ? log : nullptr;
         PROCESS_INFORMATION pi{};
+        // LOCAL PATCH (2026-12-04, online = netplay lockstep, net/ps2_lockstep.cpp): each PC runs its own game. Host online:
+        // through the lobby, in the room the launcher made (PS2X_NET_KEEP_ROOM); Join: as player 2 in the room typed.
+        // A normal Play clears all of it.
+        {
+            std::string lobby = g_game.get("online", "lobby", "");
+            if (lobby.empty())
+                lobby = PS2X_DEFAULT_LOBBY;
+            const bool hostOnline = g_game.get("online", "mode", "") == "host";
+            const std::string lockstep = hostOnline ? std::string("host:lobby")
+                                         : !g_joinRoom.empty() ? "guest:lobby:" + g_joinRoom : std::string();
+            SetEnvironmentVariableA("PS2X_NETPLAY", lockstep.empty() ? nullptr : "1");
+            SetEnvironmentVariableA("PS2X_LOCKSTEP", lockstep.empty() ? nullptr : lockstep.c_str());
+            SetEnvironmentVariableA("PS2X_LOBBY", lockstep.empty() || lobby.empty() ? nullptr : lobby.c_str());
+            g_joinRoom.clear();
+        }
         std::wstring command = L"\"" + runner.wstring() + L"\" \"" + (g_gameDir / "SLUS_204.59").wstring() + L"\"";
         const BOOL ok = CreateProcessW(runner.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                                        nullptr, g_gameDir.wstring().c_str(), &si, &pi);
@@ -904,6 +1106,12 @@ namespace
         {
             CloseHandle(g_gameProcess);
             g_gameProcess = nullptr;
+            if (!g_onlineLog.empty()) // (the online log is also the last run's log)
+            {
+                std::error_code ec;
+                fs::copy_file(g_onlineLog, g_gameDir / "captures" / "last_run.log", fs::copy_options::overwrite_existing, ec);
+                g_onlineLog.clear();
+            }
             KillTimer(g_hwnd, kWatchTimer);
             post(L"exited");
             return;
@@ -959,10 +1167,287 @@ namespace
         {
             if (g_gameProcess)
                 return;
+            // (2026-12-05, room screen) hosting the room: its old connection code (an earlier session) is replaced by the
+            // placeholder first, so player 2's launcher waits for this game's new code instead of joining the old one
+            if (values["online"] == "1" && !g_hostRoom.empty())
+                ps2x::net::httpRequest("PUT", lobbyBase() + "/room/" + g_hostRoom + "/host", "SHN2:pending", 5000,
+                                       "x-room-token: " + g_hostToken + "\r\n");
             if (!applyAndSave(values, error) || !startGame(error))
                 post(widen("error:" + error));
             else
                 post(L"starting");
+        }
+        else if (command == "onlinepref")
+        {
+            // LOCAL PATCH (server browser): the Online screen's name and "list publicly" are kept as soon as they change
+            // (not only with Save settings / Host online). Only these two keys are written.
+            if (values.count("octl")) // (2026-12-05) the lobby's control scheme: any | keyboard | controller
+            {
+                const std::string c = values["octl"];
+                g_game.set("online", "controls", c == "keyboard" || c == "controller" ? c : std::string("any"));
+            }
+            if (values.count("opub"))
+                g_game.set("online", "public", values["opub"] == "1" ? "true" : "false");
+            if (values.count("oname"))
+            {
+                std::string name = values["oname"];
+                for (char &c : name)
+                    if (c == '\r' || c == '\n' || c == '=')
+                        c = ' ';
+                g_game.set("online", "name", utf8Cut(name, 48)); // (24 letters of any script: bytes, whole characters)
+            }
+            g_game.save((g_gameDir / "settings.ini").string());
+            seatPrefs();
+        }
+        else if (command == "rooms")
+        {
+            // LOCAL PATCH (server browser, 2026-11-29): the open public rooms from the lobby (GET /rooms), read on a
+            // thread (the lobby may be slow) and handed to the page as rooms:<json> (or rooms-error:<why>).
+            std::string lobby = g_game.get("online", "lobby", "");
+            if (lobby.empty())
+                lobby = PS2X_DEFAULT_LOBBY;
+            while (!lobby.empty() && lobby.back() == '/')
+                lobby.pop_back();
+            if (lobby.empty())
+            {
+                post(L"rooms-error:No lobby is set up yet, so there is no room list (see tools/online/worker/README.md).");
+                return;
+            }
+            static std::atomic<bool> s_busy{false};
+            if (s_busy.exchange(true))
+                return; // (one request at a time)
+            std::thread([lobby]() {
+                const ps2x::net::HttpResult r = ps2x::net::httpRequest("GET", lobby + "/rooms?ver=" + std::to_string(ps2x::net::kVersion), {}, 6000);
+                if (r.status == 200 && r.body.find("\"rooms\"") != std::string::npos && !r.body.empty() && r.body[0] == '{')
+                {
+                    // (2026-12-02) this build's online protocol goes with the list ("me"): the page marks rooms of another
+                    // version, which could not be joined
+                    std::string body = r.body;
+                    body.insert(1, "\"me\":" + std::to_string(ps2x::net::kVersion) + ",");
+                    postFromThread(L"rooms:" + widen(body));
+                }
+                else
+                    postFromThread(r.status == 0 ? L"rooms-error:The lobby could not be reached. Check the internet connection."
+                                                 : L"rooms-error:The lobby answered with an error (" + std::to_wstring(r.status) + L").");
+                s_busy.store(false);
+            }).detach();
+        }
+        else if (command == "makeroom")
+        {
+            // LOCAL PATCH (2026-12-03, user: "when you click create a room it should generate the code there and then"):
+            // the launcher makes the room at the lobby (a placeholder code) and shows it at once; the game, started
+            // with PS2X_NET_KEEP_ROOM=room:token, puts its real connection code into the same room. The room is kept
+            // for the launcher's lifetime (the lobby keeps it 24 h).
+            static std::string &s_room = g_hostRoom, &s_token = g_hostToken;
+            g_quickRoom.store(values["qm"] == "1");
+            if (g_hostRoomGone.exchange(false))
+            {
+                s_room.clear();
+                s_token.clear();
+                SetEnvironmentVariableA("PS2X_NET_KEEP_ROOM", nullptr);
+            }
+            if (!s_room.empty())
+            {
+                post(widen("room:" + s_room));
+                seatStart(s_room, s_token, "host");
+                return;
+            }
+            if (values.count("oname"))
+            {
+                std::string name = values["oname"];
+                for (char &c : name)
+                    if (c == '\r' || c == '\n' || c == '=')
+                        c = ' ';
+                g_game.set("online", "name", utf8Cut(name, 48));
+            }
+            if (values.count("opub"))
+                g_game.set("online", "public", values["opub"] == "1" ? "true" : "false");
+            g_game.save((g_gameDir / "settings.ini").string());
+            seatPrefs();
+            std::string lobby = g_game.get("online", "lobby", "");
+            if (lobby.empty())
+                lobby = PS2X_DEFAULT_LOBBY;
+            while (!lobby.empty() && lobby.back() == '/')
+                lobby.pop_back();
+            if (lobby.empty())
+            {
+                post(L"room-error:No lobby is set up.");
+                return;
+            }
+            static std::atomic<bool> s_busy{false};
+            if (s_busy.exchange(true))
+                return;
+            std::thread([lobby]() {
+                const ps2x::net::HttpResult r = ps2x::net::httpRequest("POST", lobby + "/room", "SHN2:pending", 8000);
+                const std::string room = ps2x::net::jsonField(r.body, "room");
+                const std::string token = ps2x::net::jsonField(r.body, "token");
+                if (r.status == 200 && room.size() == 6u && !token.empty())
+                {
+                    s_room = room;
+                    s_token = token;
+                    SetEnvironmentVariableA("PS2X_NET_KEEP_ROOM", (room + ":" + token).c_str()); // (the game inherits it)
+                    postFromThread(widen("room:" + room));
+                    seatStart(room, token, "host");
+                }
+                else
+                    postFromThread(r.status == 0 ? L"room-error:The lobby could not be reached. Check the internet connection."
+                                                 : L"room-error:The lobby answered with an error (" + std::to_wstring(r.status) + L").");
+                s_busy.store(false);
+            }).detach();
+        }
+        else if (command == "lobbyreq")
+        {
+            // (2026-12-09) Quick match: the page asks the lobby's /match routes (method, path, body) and gets the answer
+            // back as lobbyres:<tag>|<status>|<body>. Only /match paths.
+            const std::string method = values["method"], path = values["path"], body = values["body"], tag = values["tag"];
+            if ((method != "GET" && method != "POST" && method != "DELETE") || path.rfind("/match", 0) != 0 ||
+                path.find("..") != std::string::npos || tag.find('|') != std::string::npos)
+                return;
+            const std::string lobby = lobbyBase();
+            if (lobby.empty())
+            {
+                post(widen("lobbyres:" + tag + "|0|"));
+                return;
+            }
+            std::thread([lobby, method, path, body, tag]() {
+                const ps2x::net::HttpResult r = ps2x::net::httpRequest(method, lobby + path, body, 8000);
+                postFromThread(widen("lobbyres:" + tag + "|" + std::to_string(r.status) + "|" + r.body));
+            }).detach();
+        }
+        else if (command == "netver")
+            post(L"netver:" + std::to_wstring(ps2x::net::kVersion));
+        else if (command == "copy")
+        {
+            const std::string text = values["text"];
+            if (!text.empty() && OpenClipboard(nullptr))
+            {
+                EmptyClipboard();
+                const std::wstring w = widen(text);
+                if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t)))
+                {
+                    std::memcpy(GlobalLock(mem), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(mem);
+                    if (!SetClipboardData(CF_UNICODETEXT, mem))
+                        GlobalFree(mem);
+                }
+                CloseClipboard();
+            }
+        }
+        else if (command == "enterroom")
+        {
+            // (2026-12-05) player 2 takes a seat in the room (no game yet): the room screen shows both players; the
+            // page starts player 2's game ('join') when the host's game is up
+            std::string code = values["code"];
+            code.erase(0, code.find_first_not_of(" \t\r\n"));
+            code.erase(code.find_last_not_of(" \t\r\n") + 1);
+            for (char &c : code)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (code.size() != 6u)
+            {
+                post(L"error:Type the 6-letter room code.");
+                return;
+            }
+            if (!g_hostRoom.empty())
+            {
+                post(L"error:You are hosting room " + widen(g_hostRoom) + L": close it first.");
+                return;
+            }
+            if (values.count("oname"))
+            {
+                std::string name = values["oname"];
+                for (char &c : name)
+                    if (c == '\r' || c == '\n' || c == '=')
+                        c = ' ';
+                g_game.set("online", "name", utf8Cut(name, 48));
+                g_game.save((g_gameDir / "settings.ini").string());
+            }
+            seatStart(code, {}, "guest");
+            post(widen("lobby-in:" + code));
+        }
+        else if (command == "openlogs")
+        {
+            // (2026-12-05) the online screen's Logs button: the folder of kept online logs (made if there is none yet)
+            const fs::path dir = g_gameDir / "captures" / "online_logs";
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            ShellExecuteW(nullptr, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        else if (command == "leaveroom")
+        {
+            // player 2 leaves the room / the host closes it (the lobby removes it and its list entry)
+            if (g_gameProcess)
+            {
+                post(L"error:Close the game first.");
+                return;
+            }
+            std::string room, token, role, id;
+            {
+                std::lock_guard lock(g_seatMutex);
+                room = g_seatRoom; token = g_seatToken; role = g_seatRole; id = g_seatId;
+                g_seatRoom.clear();
+            }
+            ++g_seatGen;
+            g_quickRoom.store(false);
+            if (role == "host")
+            {
+                g_hostRoom.clear();
+                g_hostToken.clear();
+                SetEnvironmentVariableA("PS2X_NET_KEEP_ROOM", nullptr);
+            }
+            if (!room.empty())
+            {
+                const std::string lobby = lobbyBase();
+                std::thread([lobby, room, token, role, id]() {
+                    ps2x::net::httpRequest("DELETE", lobby + "/room/" + room + "/seat",
+                                           "{\"role\":\"" + role + "\",\"id\":\"" + jsonEsc(id) + "\"}", 6000,
+                                           role == "host" ? "x-room-token: " + token + "\r\n" : std::string());
+                }).detach();
+            }
+            post(role == "host" ? L"lobby-closed:Room closed." : L"lobby-closed:You left the room.");
+        }
+        else if (command == "join")
+        {
+            // LOCAL PATCH (online co-op, 2026-11-29: src/lib/net, reference/online_coop_plan.md). The Online card's box:
+            //  - a long code (SHN1:...) while this PC hosts = player 2's answer: handed to the game (online_answer.txt)
+            //  - a long code otherwise = join that host directly (no lobby)
+            //  - a 6-letter room code = join through the lobby ([online] lobby)
+            std::string code = values["code"];
+            code.erase(0, code.find_first_not_of(" \t\r\n"));
+            code.erase(code.find_last_not_of(" \t\r\n") + 1);
+            const bool longCode = code.rfind("SHN", 0) == 0 && code.size() > 16u;
+            // (2026-12-04) online play runs the game on both PCs (netplay lockstep): player 2 starts their own game, which
+            // joins the room through the lobby, gets the host's gameplay settings and save, and plays in step with the host
+            if (longCode)
+            {
+                post(L"error:Type the 6-letter room code from the host (long codes were for the old online mode).");
+                return;
+            }
+            if (code.size() != 6u)
+            {
+                post(L"error:Type the 6-letter room code from the host.");
+                return;
+            }
+            if (g_gameProcess)
+            {
+                post(L"error:The game is already running - close it first.");
+                return;
+            }
+            for (char &c : code)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (!applyAndSave(values, error))
+            {
+                post(widen("error:" + error));
+                return;
+            }
+            g_joinRoom = code;
+            if (!startGame(error))
+            {
+                g_joinRoom.clear();
+                post(widen("error:" + error));
+                return;
+            }
+            post(L"starting");
+            post(L"toast:Joining room " + widen(code) + L" as player 2...");
         }
         else if (command == "stop")
         {
@@ -1223,12 +1708,21 @@ namespace
     {
         wchar_t local[MAX_PATH] = {};
         SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local);
-        const std::wstring dataDir = std::wstring(local) + L"\\ShinobiLauncher\\WebView2";
+        std::wstring dataDir = std::wstring(local) + L"\\ShinobiLauncher\\WebView2";
+        if (const wchar_t *d = _wgetenv(L"SHINOBI_LAUNCHER_WEBDATA")) // (test hook, 2026-12-09: two launchers on one PC)
+            dataDir = d;
         const std::string init = initScript();
         // The launcher music may start on its own (no click first). Note: launchers sharing the user data folder must
         // use the same arguments, so this is fixed rather than depending on whether music exists.
         auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-        options->put_AdditionalBrowserArguments(L"--autoplay-policy=no-user-gesture-required");
+        {
+            // (developer test hook, 2026-11-29) PS2X_LAUNCHER_DEBUG_PORT=<port>: the page can be driven from outside
+            // (DevTools protocol) for automatic launcher tests. Off unless set.
+            std::wstring args = L"--autoplay-policy=no-user-gesture-required";
+            if (const wchar_t *port = _wgetenv(L"PS2X_LAUNCHER_DEBUG_PORT"))
+                args += L" --remote-debugging-port=" + std::wstring(port);
+            options->put_AdditionalBrowserArguments(args.c_str());
+        }
         CreateCoreWebView2EnvironmentWithOptions(
             nullptr, dataDir.c_str(), options.Get(),
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -1537,6 +2031,7 @@ namespace
             }
             return 0;
         case WM_DESTROY:
+            seatLeaveNow(); // (room screen) closing the launcher leaves the room / closes it (not while its game runs)
             if (g_controller)
                 g_controller->Close();
             PostQuitMessage(0);

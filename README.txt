@@ -13,6 +13,36 @@
 
 
 ------------------------------------------------------------------------------
+  WHAT'S NEW IN v0.8
+------------------------------------------------------------------------------
+
+  - 2-PLAYER CO-OP for the whole game, a mode the original never had.
+  - Local co-op (LOCAL CO-OP button in the launcher): split screen on one PC,
+    left/right or top/bottom. Player 2 has a green scarf and their own camera,
+    health, HUD and lock-on. Enemies go after both of you. A fallen player comes
+    back after 10 s, 30 s or at the end of the stage (your choice); game over
+    only when both are down. Double TATE when you both earned one. Pick a
+    controller or keyboard and mouse for each player.
+  - Online co-op (ONLINE button): each player runs their own game on their own
+    PC, kept in lockstep. Create a room and share the 6-letter code, list it
+    publicly, join from the open rooms list, or press FIND A PLAYER (Quick
+    Match) to be paired with anyone searching. Free, no accounts. The host picks
+    the stage and settings; player 2's own files are never changed. Player 2 can
+    leave and rejoin while the host plays on. Plays best with someone not too
+    far away (you connect straight to each other).
+      Online keys: Shift+F2 online info on/off, Shift+F3 your controls,
+      F1 pauses both games.
+  - HD movies (Mod Menu > Look): upscaled story movies play in place of the
+    originals, with the same sound, subtitles and skipping. The movies are a
+    separate download (see the release page).
+  - Older CPUs: the PS2 sound processor runs on its own thread and there is a
+    new program for CPUs with AVX but no AVX2 (e.g. AMD FX). The launcher picks
+    the right one by itself.
+  - Stage intros: the strips are black when IMAX mode is off. HD textures on by
+    default.
+
+
+------------------------------------------------------------------------------
   WHAT'S NEW IN v0.7 (v0.7.4)
 ------------------------------------------------------------------------------
 

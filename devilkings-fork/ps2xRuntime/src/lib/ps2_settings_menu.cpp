@@ -25,7 +25,7 @@ namespace
 
     constexpr Tab kTabs[] = {
         {"Vídeo", "video"},       {"Desempenho", "performance"}, {"Áudio", "audio"}, {"Controles", nullptr},
-        {"Saves", "saves"},       {"Hacks", nullptr},            {"Avançado", "advanced"},
+        {"Saves", "saves"},       {"Co-op", "coop"},             {"Hacks", nullptr},            {"Avançado", "advanced"},
     };
 
     void helpLine(const char *text)

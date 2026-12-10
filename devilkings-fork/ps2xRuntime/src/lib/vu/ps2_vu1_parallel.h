@@ -35,6 +35,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         const ps2x::vu1c::Program *program = nullptr;
         const ps2x::vu1c::EntryInputs *inputs = nullptr;
         bool mscal = false;
+        bool discardGif = false; // (netplay) its PATH1 output is dropped at the commit
         uint32_t entryPc = 0;
         uint32_t top = 0;
         uint32_t itop = 0;
@@ -53,6 +54,20 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         std::vector<uint32_t> gifSizes;
         uint32_t errors = 0;
         std::atomic<bool> done{false};
+        // LOCAL PATCH (register chain): a run started while the run just before it was still going waits for it (on
+        // its worker) and starts from the registers that run wrote, instead of the older ones the VIF1 thread had. The
+        // commit checks are unchanged (inputsMatch compares with the state the runs ahead really left).
+        std::atomic<uint32_t> generation{0}; // +1 each time the slot is filled (prepare)
+        Slot *chainFrom = nullptr;           // the run before, or none
+        uint32_t chainGeneration = 0;        // its generation when this run was filled
+        uint16_t chainVi = 0;                // registers this run took from the run before (and that one's own)
+        uint64_t chainVf[2] = {};            // vf lanes, bit reg * 4 + component
+        uint8_t chainAcc = 0;                // ACC lanes; 16 = Q, 32 = I, 64 = MAC
+        uint32_t chained = 0;                // diagnostics: 1 if this run started from the run before's registers
+        // LOCAL PATCH (status chain): the status the runs ahead were expected to leave when this run starts (the VIF1
+        // thread's, or the run before's result when chained); a run that reads its inputs as it goes (kInputDynamic)
+        // starts from it instead of a clear status.
+        uint32_t statusBase = 0;
     };
 
     // Something that takes effect in program order: a run, or a PATH2 packet the VIF sent
@@ -100,6 +115,8 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
         // 5 no inputs for the entry, 6 backing off.
         uint64_t refusals[7] = {};
         uint64_t stolen = 0;
+        uint64_t chainedRuns = 0;
+        uint64_t cascades = 0; // chained runs that failed because the run before had failed // LOCAL PATCH (register chain): runs that started from the run before's registers
         uint64_t checked = 0;
         uint64_t checkMismatches = 0;
         std::chrono::steady_clock::duration waited{};
@@ -131,6 +148,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     bool takeRedo();
     bool workAvailable() const;
     bool inputsMatch(const Slot &slot) const;
+    void logInputMiss(const Slot &slot) const;
     bool readsAhead(const Slot &slot) const;
     void merge(Slot &slot);
     void rerun(Slot &slot, QwordSet &written);
@@ -139,7 +157,10 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     void applyLog(size_t from, size_t to);
     void publish();
     bool takeAndRun();
+    bool readyToTake(uint64_t sequence);
     static void runSlot(Slot &slot);
+    static void chainRegisters(Slot &slot);
+    static uint32_t statusAfter(const Slot &slot, uint32_t before); // the status merge() leaves after this run
     void workerMain();
     void reportStats();
 
@@ -162,6 +183,7 @@ struct VU1Interpreter::Parallel final : public Vu1RunQueue
     uint64_t committedRuns = 0; // runs in effect
     uint32_t predictedPc = kUnknownPc;
     bool inCommit = false;
+    uint64_t lastFailedSequence = ~0ull; // LOCAL PATCH (register chain): the last run whose first try failed
     std::deque<Item> items;
     std::vector<LogEntry> log;
     std::vector<uint8_t> committedMemory; // VU1 data with the items before items.front() in effect

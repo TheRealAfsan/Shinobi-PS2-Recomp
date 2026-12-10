@@ -1,3 +1,4 @@
+#include "runtime/ps2_fmv_replace.h"
 #include "Common.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
@@ -2586,6 +2587,7 @@ namespace ps2_stubs
                 frameCount = playback.picturesServed;
                 playback.picturesServed += 1u;
                 ps2xNoteMoviePicture(width, height); // LOCAL PATCH: IMAX mode for movies
+                ps2x::fmv::notePicture(frame.pts90k, frameCount); // LOCAL PATCH: HD movies (GitHub #31)
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;
                 haveFrame = true;

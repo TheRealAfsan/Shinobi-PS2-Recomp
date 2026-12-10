@@ -83,6 +83,17 @@ else()
     )
     FetchContent_MakeAvailable(raylib)
 
+    # LOCAL PATCH (online co-op, 2026-11-29): ICE / STUN / TURN over UDP for the online session (src/lib/net).
+    set(NO_TESTS ON CACHE BOOL "" FORCE)
+    set(NO_SERVER ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        libjuice
+        GIT_REPOSITORY "https://github.com/paullouisageneau/libjuice.git"
+        GIT_TAG "v1.7.5"
+        GIT_PROGRESS TRUE
+    )
+    FetchContent_MakeAvailable(libjuice)
+
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
             imgui
@@ -391,6 +402,14 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
+    src/lib/net/ps2_netplay.cpp
+    src/lib/net/ps2_netplay_game.cpp
+    src/lib/net/ps2_netplay_hash.cpp
+    src/lib/net/ps2_lockstep.cpp
+    src/lib/net/ps2_netplay_video.cpp
+    src/lib/net/ps2_netplay_audio.cpp
+    src/lib/net/ps2_net_http.cpp
+    src/lib/net/ps2_net_crypto.cpp
     src/lib/ps2_profiler.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
@@ -401,6 +420,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_bench.cpp
     src/lib/ps2_sysstats.cpp
     src/lib/ps2_intro_video.cpp
+    src/lib/ps2_fmv_replace.cpp
     src/lib/ps2_ingame_menu.cpp
     src/lib/ps2_adx_check.cpp
     src/lib/ps2_scarf_colour.cpp
@@ -420,6 +440,8 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_framegen.cpp
     src/lib/ps2_cri_rna.cpp
     src/lib/ps2_savestate.cpp
+    src/lib/ps2_coop.cpp
+    src/lib/ps2_netstate.cpp
     src/lib/ps2_player_textures.cpp
     src/launcher/launcher_settings_map.cpp
     src/lib/games_database.cpp
@@ -515,7 +537,7 @@ if(_ps2x_vu1_clang)
         add_custom_command(
             OUTPUT "${_obj}"
             COMMAND "${_ps2x_vu1_clang}" /nologo /c /O2 /Ob2 /Oi /Gy /Gw /GF /DNDEBUG /DWIN32 /D_WINDOWS /EHsc
-                    -std:c++20 /MD ${PS2X_CLANG_ARCH_FLAG} /GS- /Z7 -DPLATFORM_DESKTOP -DPS2X_HAVE_PGS=1
+                    -std:c++20 /MD ${PS2X_CLANG_ARCH_FLAG} ${PS2X_CLANG_FP_FLAGS} /GS- /Z7 -DPLATFORM_DESKTOP -DPS2X_HAVE_PGS=1
                     "-I${CMAKE_CURRENT_SOURCE_DIR}/include" "-I${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel"
                     "-I${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/include"
                     "${_src}" "/Fo${_obj}"
@@ -632,6 +654,8 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+target_link_libraries(ps2_runtime PUBLIC juice-static) # LOCAL PATCH (online co-op)
+target_compile_definitions(ps2_runtime PUBLIC JUICE_STATIC)
 if(WIN32)
     # LOCAL PATCH: studio intro video (ps2_intro_video.cpp): Windows Media Foundation.
     target_link_libraries(ps2_runtime PUBLIC mfplat mfreadwrite mfuuid ole32)
@@ -785,6 +809,7 @@ if(WIN32 AND NOT PS2X_IS_VITA)
         src/launcher/launcher_pads.cpp # LOCAL PATCH: the kind of controller connected
         src/launcher/launcher_update.cpp
         src/launcher/launcher_pack.cpp # LOCAL PATCH: bin/Shinobi.pack (LZMA SDK below, public domain)
+        src/lib/net/ps2_net_http.cpp # LOCAL PATCH (server browser): the lobby's room list
         src/launcher/lzma/LzmaDec.c
         src/launcher/lzma/Bra86.c
         src/launcher/launcher_icon.rc
@@ -811,4 +836,17 @@ if(WIN32 AND NOT PS2X_IS_VITA)
         target_link_options(ShinobiLauncherClassic PRIVATE /ENTRY:mainCRTStartup)
         target_compile_options(ShinobiLauncherClassic PRIVATE /utf-8)
     endif()
+endif()
+
+# LOCAL PATCH (online co-op, 2026-11-29): the online session without the game (two processes on one PC or a LAN).
+if(WIN32 AND TARGET juice-static)
+    add_executable(ShinobiNetTest src/tools/netplay_test.cpp src/lib/net/ps2_netplay.cpp src/lib/net/ps2_net_crypto.cpp)
+    target_link_libraries(ShinobiNetTest PRIVATE juice-static)
+    target_compile_definitions(ShinobiNetTest PRIVATE JUICE_STATIC)
+    target_compile_features(ShinobiNetTest PRIVATE cxx_std_20)
+    # the guest's viewer (no game files): player 2's picture from the host, this PC's pad back
+    add_executable(ShinobiOnline src/tools/online_guest.cpp src/tools/online_guest_stack.cpp src/lib/net/ps2_netplay.cpp src/lib/net/ps2_net_http.cpp src/lib/net/ps2_net_crypto.cpp)
+    target_link_libraries(ShinobiOnline PRIVATE juice-static raylib ffmpeg)
+    target_compile_definitions(ShinobiOnline PRIVATE JUICE_STATIC)
+    target_compile_features(ShinobiOnline PRIVATE cxx_std_20)
 endif()

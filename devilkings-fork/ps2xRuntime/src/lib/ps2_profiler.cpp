@@ -231,7 +231,17 @@ namespace
             std::sort(functions.begin(), functions.end(),
                       [](const auto &a, const auto &b) { return a.second > b.second; });
 
-            std::fprintf(out, "\nthread %lu: %llu samples\n", static_cast<unsigned long>(id),
+            std::string threadName;
+            {
+                PWSTR desc = nullptr;
+                if (SUCCEEDED(GetThreadDescription(thread->handle, &desc)) && desc)
+                {
+                    for (const wchar_t *p = desc; *p; ++p)
+                        threadName += static_cast<char>(*p < 128 ? *p : '?');
+                    LocalFree(desc);
+                }
+            }
+            std::fprintf(out, "\nthread %lu (%s): %llu samples\n", static_cast<unsigned long>(id), threadName.c_str(),
                          static_cast<unsigned long long>(thread->samples));
             const size_t shown = std::min<size_t>(functions.size(), 40u);
             for (size_t i = 0; i < shown; ++i)
@@ -247,7 +257,7 @@ namespace
             size_t described = 0;
             for (size_t i = 0; i < functions.size() && described < 10u; ++i)
             {
-                if (isWaitFunction(functions[i].first) ||
+                if ((isWaitFunction(functions[i].first) && !stacksWanted()) || // with stacks: who waits, too
                     functions[i].second * 200u < thread->samples) // under 0.5%
                     continue;
                 ++described;

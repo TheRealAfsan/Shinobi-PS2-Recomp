@@ -505,6 +505,9 @@ bool ps2xDualSenseRead(Ps2xDualSenseInput &out)
 // A haptic pulse: `left` and `right` strengths 0..1, `ms` long, starting `delayMs` from now.
 void ps2xHapticPulse(float left, float right, float ms, float delayMs)
 {
+    extern bool ps2xCoopHapticForPad(); // LOCAL PATCH (co-op): only this controller's player's effects
+    if (!ps2xCoopHapticForPad())
+        return;
     ensureStarted();
     extern bool ps2xHapticAudioActive();
     extern void ps2xHapticAudioPulse(float left, float right, float ms, float delayMs);

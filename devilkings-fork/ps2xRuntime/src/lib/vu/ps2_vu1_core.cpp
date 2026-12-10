@@ -1280,7 +1280,9 @@ void VU1Interpreter::finishXgkick()
 
     if (m_gifCapture)
         m_gifCapture->insert(m_gifCapture->end(), m_xgkick.packet.data(), m_xgkick.packet.data() + m_xgkick.totalBytes);
-    if (m_activeMemory)
+    if (m_discardGif)
+        ;
+    else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
@@ -2456,6 +2458,8 @@ void VU1Interpreter::exportCompiledState(ps2x::vu1c::Exec &x, uint8_t *vuData, u
     x.submitGif = [](void *user, const uint8_t *data, uint32_t size)
     {
         auto *self = static_cast<VU1Interpreter *>(user);
+        if (self->m_discardGif)
+            return;
         const auto gifStart = std::chrono::steady_clock::now();
         if (self->m_activeMemory)
             self->m_activeMemory->submitGifPacket(GifPathId::Path1, data, size);

@@ -25,6 +25,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <deque>
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <map>
@@ -46,6 +50,10 @@ extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void *thread, i
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread();
 #endif
 
+// (netplay stats) set by the EE scheduler while its game thread is in an idle step (EeScheduler.cpp): IOP waits
+// then cost nothing (the thread would sleep anyway) and are counted apart
+thread_local bool g_ps2xIopIdleStep = false;
+
 namespace ps2x::iop::detail
 {
     // Host nanoseconds spent running the IOP (timed runs only: when the runtime has set deferral).
@@ -53,6 +61,11 @@ namespace ps2x::iop::detail
     // LOCAL PATCH (GitHub #28): with the IOP on its own thread, the host time the game's thread still loses to it (waiting
     // for the worker, running its host calls, small inline runs); that is what iopRunNanoseconds() reports then.
     static std::atomic<uint64_t> g_iopGameNs{0};
+    static std::atomic<uint64_t> g_iopDeferredWrites{0}; // (netplay worker) held writes applied at joins
+    // (netplay stats, PS2X_STATS_LOG) the game's thread's IOP time by where: [0] entry points, [1] hand-overs,
+    // [2] idle point, [3] IOP cycles run on the game's thread itself (before an RPC etc.)
+    static std::atomic<uint64_t> g_iopNetNs[4];
+    static thread_local int t_joinWhy = 0;
     static std::atomic<bool> g_iopThreaded{false};
     static thread_local bool t_iopWorker = false;
     static uint64_t iopNowNs() noexcept
@@ -1241,7 +1254,10 @@ namespace ps2x::iop::detail
             workNs += ns;
             g_iopRunNs.fetch_add(ns, std::memory_order_relaxed);
             if (!t_iopWorker)
+            {
                 g_iopGameNs.fetch_add(ns, std::memory_order_relaxed);
+                g_iopNetNs[3].fetch_add(ns, std::memory_order_relaxed);
+            }
             hotWindowNs += ns;
             if (hotWindowStart == std::chrono::steady_clock::time_point{})
                 hotWindowStart = end;
@@ -1320,7 +1336,26 @@ namespace ps2x::iop::detail
         explicit Worker(IopHost &host) : m_host(host)
         {
             const char *value = std::getenv("PS2X_IOP_THREAD");
-            if (value && value[0] != '\0')
+            // LOCAL PATCH (netplay T6): in netplay mode the sound processor stays on the game's thread - the worker
+            // hands its results over at host-timed checkpoints, which differ between PCs.
+            // LOCAL PATCH (2026-12-05, online speed: "we are going through the same issues we already fixed"): in netplay
+            // mode the worker now runs too, made deterministic: everything it does that the game can see waits for the
+            // game's next sync point with it (join - reached at the same instruction on both PCs):
+            //  - its writes to the game's memory (SIF transfers to the EE) are held and applied there, in order;
+            //  - its host calls (SIF commands, sound commands, memory card, guest callbacks) are run only there, never at
+            //    the game's next checkpoint (servicePending: host-timed);
+            //  - "too much handed over, wait" counts the cycles handed over since the last join, not what the worker
+            //    has done yet.
+            // Both PCs must run the IOP the same way, so it is on whatever the CPU count (PS2X_NET_IOP_THREAD=0: off,
+            // the old inline IOP - then on both PCs).
+            const char *net = std::getenv("PS2X_NETPLAY");
+            if (net && net[0] == '1')
+            {
+                const char *t = std::getenv("PS2X_NET_IOP_THREAD");
+                enabled = !(t && t[0] == '0');
+                m_det = enabled;
+            }
+            else if (value && value[0] != '\0')
                 enabled = value[0] != '0';
             else
                 enabled = std::thread::hardware_concurrency() >= 6u;
@@ -1328,6 +1363,7 @@ namespace ps2x::iop::detail
         ~Worker() override { stop(); }
 
         bool enabled = false;
+        bool det() const { return m_det; } // netplay mode (see the constructor)
 
         void start(Impl *impl)
         {
@@ -1357,12 +1393,38 @@ namespace ps2x::iop::detail
         void submit(uint64_t iopCycles)
         {
             constexpr uint64_t kMaxQueued = 1228800u; // two frames of IOP time
+            // (netplay) the previous hand-over is finished first - its writes, reads and host calls happen here, a fixed
+            // point - and then the worker runs this one while the game goes on to the next. Otherwise everything it
+            // needed from the game's side waited for the next RPC / idle point and the game did the work there itself.
+            static const bool s_pipe = [] { const char *e = std::getenv("PS2X_NET_IOP_PIPE"); return !(e && e[0] == '0'); }();
+            if (m_det && s_pipe)
+            {
+                t_joinWhy = 1;
+                join();
+                t_joinWhy = 0;
+            }
             std::unique_lock<std::mutex> lock(m_mutex);
             m_work += iopCycles;
+            if (m_det)
+            {
+                m_batches.push_back(iopCycles);
+                m_queuedA.store(m_batches.size(), std::memory_order_release);
+                m_busyA.store(true, std::memory_order_release);
+            }
             if (!m_busy)
             {
                 m_busy = true;
                 m_wake.notify_one();
+            }
+            if (m_det)
+            {
+                m_sinceJoin += iopCycles; // (netplay: by what was handed over, the same on both PCs)
+                if (m_sinceJoin > kMaxQueued)
+                {
+                    lock.unlock();
+                    join();
+                }
+                return;
             }
             if (m_work > kMaxQueued)
             {
@@ -1374,8 +1436,8 @@ namespace ps2x::iop::detail
         // Game's side: a host call the worker is waiting on, if any.
         void servicePending() const
         {
-            if (!m_callPosted.load(std::memory_order_acquire) || onWorker())
-                return;
+            if (m_det || !m_callPosted.load(std::memory_order_acquire) || onWorker())
+                return; // (netplay: host calls only in join)
             const uint64_t start = iopNowNs();
             std::unique_lock<std::mutex> lock(m_mutex);
             if (m_call)
@@ -1390,26 +1452,131 @@ namespace ps2x::iop::detail
             if (!m_thread.joinable() || onWorker() || m_inCall > 0)
                 return;
             const uint64_t start = iopNowNs();
+            if (m_det && spinUs() != 0u)
+            {
+                // (netplay) the worker is usually a few microseconds from done: look rather than sleep (see loop)
+                const uint64_t until = start + spinUs() * 1000u;
+                while (m_busyA.load(std::memory_order_acquire) && !m_callPosted.load(std::memory_order_acquire) &&
+                       iopNowNs() < until)
+                    spinPause();
+            }
             std::unique_lock<std::mutex> lock(m_mutex);
+            if (m_det)
+                m_sinceJoin = 0u;
             if (!m_busy && !m_work)
+            {
+                lock.unlock();
+                applyDeferred();
+                if (m_det)
+                {
+                    g_iopGameNs.fetch_add(iopNowNs() - start, std::memory_order_relaxed); // (the look above, if any)
+                    g_iopNetNs[(g_ps2xIopIdleStep ? 2 : t_joinWhy & 3)].fetch_add(iopNowNs() - start, std::memory_order_relaxed);
+                }
                 return;
+            }
+            uint64_t callNs = 0u, calls = 0u;
             while (m_busy || m_work)
             {
                 if (m_call)
                 {
+                    const uint64_t c0 = iopNowNs();
                     runCall(lock);
+                    callNs += iopNowNs() - c0;
+                    ++calls;
                     continue;
                 }
                 m_eeCv.wait(lock, [this]() { return (!m_busy && !m_work) || m_call != nullptr; });
             }
             lock.unlock();
-            g_iopGameNs.fetch_add(iopNowNs() - start, std::memory_order_relaxed);
+            applyDeferred();
+            const uint64_t spent = iopNowNs() - start;
+            g_iopGameNs.fetch_add(spent, std::memory_order_relaxed);
+            if (m_det)
+            {
+                g_iopNetNs[(g_ps2xIopIdleStep ? 2 : t_joinWhy & 3)].fetch_add(spent, std::memory_order_relaxed);
+                // (PS2X_STATS_LOG) where the game's thread spends its IOP time in netplay mode, every 10 s
+                static const bool s_stats = std::getenv("PS2X_STATS_LOG") != nullptr;
+                static uint64_t s_t0 = 0, s_joins = 0, s_calls = 0, s_callNs = 0, s_waitNs = 0;
+                if (s_stats)
+                {
+                    ++s_joins;
+                    s_calls += calls;
+                    s_callNs += callNs;
+                    s_waitNs += spent - callNs;
+                    const uint64_t now = iopNowNs();
+                    if (!s_t0)
+                        s_t0 = now;
+                    if (now - s_t0 >= 10'000'000'000ull)
+                    {
+                        const double sec = (now - s_t0) / 1e9;
+                        uint64_t by[4];
+                        for (int i = 0; i < 4; ++i)
+                            by[i] = g_iopNetNs[i].exchange(0u);
+                        std::fprintf(stderr, "[iop-net] per second: %.0f busy joins, waiting for the worker %.1f ms, %.0f host calls "
+                                             "run here %.1f ms | game thread: entry points %.1f, hand-overs %.1f, idle point %.1f, "
+                                             "run itself %.1f ms\n", s_joins / sec, s_waitNs / 1e6 / sec, s_calls / sec,
+                                     s_callNs / 1e6 / sec, by[0] / 1e6 / sec, by[1] / 1e6 / sec, by[2] / 1e6 / sec, by[3] / 1e6 / sec);
+                        s_t0 = now;
+                        s_joins = s_calls = s_callNs = s_waitNs = 0;
+                    }
+                }
+            }
+        }
+
+        // (netplay, game's thread) the worker's held writes to the game's memory, in the order it made them
+        void applyDeferred() const
+        {
+            if (!m_det)
+                return;
+            std::vector<Deferred> list;
+            {
+                std::lock_guard<std::mutex> lock(m_deferMutex);
+                list.swap(m_deferred);
+            }
+            for (const Deferred &d : list)
+            {
+                if (d.zero)
+                    (void)m_host.zeroGuest(d.address, d.zero);
+                else
+                    (void)m_host.writeGuest(d.address, d.data.data(), d.data.size());
+            }
+            if (!list.empty())
+                g_iopDeferredWrites.fetch_add(list.size(), std::memory_order_relaxed);
         }
 
         // ---- IopHost: memory copies, files and logs straight through; the rest on the game's thread
-        bool readGuest(uint32_t address, void *destination, size_t size) const override { return m_host.readGuest(address, destination, size); }
-        bool writeGuest(uint32_t address, const void *source, size_t size) override { return m_host.writeGuest(address, source, size); }
-        bool zeroGuest(uint32_t address, size_t size) override { return m_host.zeroGuest(address, size); }
+        bool readGuest(uint32_t address, void *destination, size_t size) const override
+        {
+            // (netplay) the game's memory is read at its next sync point, where it is the same on both PCs
+            if (m_det && onWorker())
+                return proxied([&]() { return m_host.readGuest(address, destination, size); });
+            return m_host.readGuest(address, destination, size);
+        }
+        bool writeGuest(uint32_t address, const void *source, size_t size) override
+        {
+            if (m_det && onWorker() && size != 0u)
+            {
+                if (!guestRangeOk(address, size))
+                    return false;
+                const uint8_t *bytes = static_cast<const uint8_t *>(source);
+                std::lock_guard<std::mutex> lock(m_deferMutex);
+                m_deferred.push_back(Deferred{address, 0u, std::vector<uint8_t>(bytes, bytes + size)});
+                return true;
+            }
+            return m_host.writeGuest(address, source, size);
+        }
+        bool zeroGuest(uint32_t address, size_t size) override
+        {
+            if (m_det && onWorker() && size != 0u)
+            {
+                if (!guestRangeOk(address, size))
+                    return false;
+                std::lock_guard<std::mutex> lock(m_deferMutex);
+                m_deferred.push_back(Deferred{address, size, {}});
+                return true;
+            }
+            return m_host.zeroGuest(address, size);
+        }
         bool normalizeGuestAddress(uint32_t address, uint32_t &normalized) const override { return m_host.normalizeGuestAddress(address, normalized); }
         bool readIopMemory(uint32_t address, void *destination, size_t size) const override { return m_host.readIopMemory(address, destination, size); }
         bool writeIopMemory(uint32_t address, const void *source, size_t size) override { return m_host.writeIopMemory(address, source, size); }
@@ -1454,6 +1621,7 @@ namespace ps2x::iop::detail
             m_call = nullptr;
             m_callPosted.store(false, std::memory_order_release);
             lock.unlock();
+            applyDeferred(); // (netplay) what the worker wrote before the call is there when the call runs
             ++m_inCall;
             (*call)();
             --m_inCall;
@@ -1520,6 +1688,42 @@ namespace ps2x::iop::detail
         mutable bool m_callDone = false;
         mutable std::atomic<bool> m_callPosted{false};
         mutable int m_inCall = 0;                  // game's thread inside a posted call (only it touches this)
+        // (netplay, see the constructor)
+        bool m_det = false;
+        mutable uint64_t m_sinceJoin = 0;          // IOP cycles handed over since the last join (m_mutex)
+        std::deque<uint64_t> m_batches;            // the hand-overs not yet run, each on its own (m_mutex)
+        std::atomic<size_t> m_queuedA{0};          // m_batches.size(), for the worker's look before it sleeps
+        std::atomic<bool> m_busyA{false};          // m_busy, for join's look before it sleeps
+        static uint64_t spinUs()
+        {
+            static const uint64_t s_us = [] {
+                const char *e = std::getenv("PS2X_NET_IOP_SPIN_US");
+                return e ? std::strtoull(e, nullptr, 10) : uint64_t{400u};
+            }();
+            return s_us;
+        }
+        static void spinPause()
+        {
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        struct Deferred
+        {
+            uint32_t address;
+            size_t zero;                           // != 0: zero this many bytes, else write data
+            std::vector<uint8_t> data;
+        };
+        mutable std::mutex m_deferMutex;
+        mutable std::vector<Deferred> m_deferred;
+        bool guestRangeOk(uint32_t address, size_t size) const
+        {
+            uint32_t a = 0u, b = 0u;
+            return m_host.normalizeGuestAddress(address, a) &&
+                   m_host.normalizeGuestAddress(address + static_cast<uint32_t>(size - 1u), b) && b >= a;
+        }
     };
 
     void IopEmulator::Worker::loop()
@@ -1532,17 +1736,38 @@ namespace ps2x::iop::detail
         std::unique_lock<std::mutex> lock(m_mutex);
         for (;;)
         {
+            // (netplay) the game hands work over every ~0.4 ms and waits for it at the next hand-over: a sleeping thread
+            // takes tens of microseconds to wake on Windows, about as long as the work. So it looks for new work for a
+            // short while before it sleeps (PS2X_NET_IOP_SPIN_US, default 400, 0 = never).
+            if (m_det && m_work == 0u && !m_stop && spinUs() != 0u)
+            {
+                lock.unlock();
+                const uint64_t until = iopNowNs() + spinUs() * 1000u;
+                while (m_queuedA.load(std::memory_order_acquire) == 0u && iopNowNs() < until)
+                    spinPause();
+                lock.lock();
+            }
             m_wake.wait(lock, [this]() { return m_stop || m_work != 0u; });
             if (m_stop)
                 break;
-            const uint64_t cycles = m_work;
-            m_work = 0u;
+            // (netplay) each hand-over is run on its own, as it was handed over: the IOP's results can depend on where a
+            // run ends (events, transfers and the sound chip are looked at between runs), and how many hand-overs pile
+            // up before the worker wakes depends on this PC's timing
+            uint64_t cycles = m_work;
+            if (m_det && !m_batches.empty())
+            {
+                cycles = m_batches.front();
+                m_batches.pop_front();
+                m_queuedA.store(m_batches.size(), std::memory_order_release);
+            }
+            m_work -= cycles;
             lock.unlock();
             m_impl->timedRun(cycles);
             lock.lock();
             if (m_work == 0u)
             {
                 m_busy = false;
+                m_busyA.store(false, std::memory_order_release);
                 m_eeCv.notify_all();
             }
         }
@@ -1603,7 +1828,16 @@ namespace ps2x::iop::detail
         if (m_worker->enabled && !m_worker->onWorker())
         {
             m_worker->servicePending();
-            constexpr uint64_t kThreadBatchCycles = 8192u; // ~0.2 ms of IOP time per hand-over
+            // ~0.2 ms of IOP time per hand-over (netplay: PS2X_NET_IOP_BATCH, default 4x that - each hand-over is a sync
+            // point there, see Worker::submit)
+            static const uint64_t kThreadBatchCycles = [] {
+                const char *net = std::getenv("PS2X_NETPLAY");
+                if (!(net && net[0] == '1'))
+                    return uint64_t{8192u};
+                const char *e = std::getenv("PS2X_NET_IOP_BATCH");
+                const uint64_t v = e ? std::strtoull(e, nullptr, 10) : 32768u;
+                return std::clamp<uint64_t>(v, 1024u, 600000u);
+            }();
             const uint64_t total = m_impl->eeCycleCarry + eeCycles;
             if (total / 8u < kThreadBatchCycles)
             {
@@ -1661,7 +1895,39 @@ namespace ps2x::iop::detail
                 m_impl->eeCycleCarry %= 8u;
                 m_worker->submit(iopCycles);
             }
+            if (m_worker->det())
+            {
+                // (PS2X_STATS_LOG, netplay worker) the game's thread's IOP time by where, every 10 s
+                static const bool s_stats = std::getenv("PS2X_STATS_LOG") != nullptr;
+                static uint64_t s_t0 = 0;
+                if (s_stats)
+                {
+                    const uint64_t now = iopNowNs();
+                    if (!s_t0)
+                        s_t0 = now;
+                    if (now - s_t0 >= 10'000'000'000ull)
+                    {
+                        const double sec = (now - s_t0) / 1e9;
+                        uint64_t by[4];
+                        for (int i = 0; i < 4; ++i)
+                            by[i] = g_iopNetNs[i].exchange(0u);
+                        std::fprintf(stderr, "[iop-net] game thread ms/s: entry points %.1f, hand-overs %.1f, while idle %.1f, "
+                                             "IOP run on it %.1f | writes held %llu/s\n", by[0] / 1e6 / sec, by[1] / 1e6 / sec,
+                                     by[2] / 1e6 / sec, by[3] / 1e6 / sec,
+                                     static_cast<unsigned long long>(g_iopDeferredWrites.exchange(0u) / sec));
+                        s_t0 = now;
+                    }
+                }
+            }
+            // (netplay) the game is about to sleep: it does not wait for the worker here, the worker runs on while it
+            // sleeps (what it did is collected at the next hand-over - a fixed point too). Waiting here was most of the
+            // IOP time left on the game's thread (38-51 ms a second). PS2X_NET_IOP_IDLE_JOIN=1: wait as before.
+            static const bool s_idleJoin = [] { const char *e = std::getenv("PS2X_NET_IOP_IDLE_JOIN"); return e && e[0] == '1'; }();
+            if (m_worker->det() && !s_idleJoin)
+                return;
+            t_joinWhy = 2;
             m_worker->join();
+            t_joinWhy = 0;
             m_impl->workNs = 0u;
             return;
         }

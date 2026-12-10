@@ -1,3 +1,5 @@
+#include <filesystem>
+bool ps2xLockstepPreBoot(const std::filesystem::path &elfPath); // net/ps2_lockstep.cpp
 #include "ps2_runtime.h"
 #include "games_database.h"
 #include "runtime/ps2_settings.h"
@@ -218,8 +220,17 @@ namespace ps2x::pcsx2gs
     int replayMain();
 }
 
+#if defined(_WIN64)
+#include <math.h> // _set_FMA3_enable
+#endif
+
 int main(int argc, char *argv[])
 {
+#if defined(_WIN64)
+    // LOCAL PATCH (netplay M2): the C runtime picks FMA versions of sin / cos / exp / pow ... on CPUs that have FMA, so
+    // two PCs could get different answers from the same program. Always the plain versions.
+    _set_FMA3_enable(0);
+#endif
     // PS2X_PCSX2_REPLAY=<recording>: replay a recorded GS stream through the PCSX2 bridge and exit (no game is run).
     if (const int replayed = ps2x::pcsx2gs::replayMain(); replayed >= 0)
         return replayed;
@@ -288,6 +299,13 @@ int main(int argc, char *argv[])
                           "] | by therealafsan";
         }
 
+        // LOCAL PATCH (netplay lockstep, 2026-12-04): an online session starts before the settings are read - the guest
+        // plays with the host's gameplay settings and memory card (net/ps2_lockstep.cpp ps2xLockstepPreBoot).
+        if (!ps2xLockstepPreBoot(pathObj))
+        {
+            std::fprintf(stderr, "[lockstep] the online session could not start (no connection)\n");
+            return 1;
+        }
         // settings.ini next to the ELF, before anything reads the PS2X_* variables it sets.
         ps2x::settings::load(pathObj);
 

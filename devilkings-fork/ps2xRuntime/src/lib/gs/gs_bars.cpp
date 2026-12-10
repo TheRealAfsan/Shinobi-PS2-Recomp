@@ -218,16 +218,56 @@ namespace ps2x::bars
         };
     }
 
+    // LOCAL PATCH (performance, 2026-11-28 split profile: this scan was 2.5% of the VIF1 thread). With the bars kept
+    // only the stage-intro strips matter: a few corners each, drawn as small 2D packets. A packet whose every GIF tag is
+    // PACKED, more than one register a loop, no A+D and more than 8 loops (VU1 geometry) cannot hold one: it is passed on
+    // after reading its tag headers only.
+    static bool mayHoldStageStrip(const uint8_t *data, uint32_t size)
+    {
+        uint32_t o = 0;
+        while (o + 16u <= size)
+        {
+            uint64_t tagLo, tagHi;
+            std::memcpy(&tagLo, data + o, 8);
+            std::memcpy(&tagHi, data + o + 8u, 8);
+            o += 16u;
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t flg = static_cast<uint32_t>((tagLo >> 58) & 3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            if (flg == 0u)
+            {
+                bool addressData = false;
+                for (uint32_t r = 0; r < nreg; ++r)
+                    addressData = addressData || ((tagHi >> (r * 4u)) & 0xFu) == 0xEu;
+                if (addressData || nreg < 2u || nloop <= 8u)
+                    return true;
+                o += nloop * nreg * 16u;
+            }
+            else if (flg == 1u)
+                return true;
+            else
+                o += nloop * 16u;
+        }
+        return false;
+    }
+
     const uint8_t *apply(const uint8_t *data, uint32_t size, const State &state, std::vector<uint8_t> &scratch,
                          bool removeBands)
     {
+        if (!removeBands && !mayHoldStageStrip(data, size))
+            return data;
         thread_local std::vector<Vertex> verts;
         thread_local std::vector<std::pair<uint32_t, uint32_t>> runs;
         verts.clear();
         runs.clear();
         Walker w{state, verts, runs};
         w.walk(data, size);
-        if (removeBands)
+        static const bool s_log = std::getenv("PS2X_BARS_LOG") != nullptr;
+        // LOCAL PATCH (split perf, 2026-11-26): the research logs ([scissor], [edge], [low]) only with PS2X_BARS_LOG: they
+        // ran for every shape of every packet (a clock read each, ~3% of the VIF1 thread in split screen).
+        if (s_log)
         {
             static std::vector<uint64_t> s_all;
             for (const auto &sc : w.scissors)
@@ -238,11 +278,14 @@ namespace ps2x::bars
                                  unsigned((sc.second >> 32) & 0x7FF), unsigned((sc.second >> 48) & 0x7FF));
                 }
         }
-        static const bool s_log = std::getenv("PS2X_BARS_LOG") != nullptr;
         bool copied = false;
         for (const auto &[first, count] : runs)
         {
             if (count < 2u)
+                continue;
+            // LOCAL PATCH (split perf): only an untextured black shape (all corners black) or a textured strip of up to
+            // 4 corners can be removed below: anything else (the 3D scenery) is passed by at once.
+            if (!s_log && (verts[first].tex ? count > 4u : !verts[first].black))
                 continue;
             int32_t x0 = INT32_MAX, x1 = INT32_MIN, y0 = INT32_MAX, y1 = INT32_MIN;
             bool allBlack = true;
@@ -303,6 +346,7 @@ namespace ps2x::bars
                 continue;
             }
             // Research: every distinct shape touching the top or bottom edge (any colour, textured or not), once.
+            if (s_log)
             {
                 static std::vector<uint64_t> s_edgeSeen;
                 const Vertex &v0 = verts[first];
@@ -333,6 +377,7 @@ namespace ps2x::bars
                                   ((top >= -2.0f && top <= 2.0f) || (bottom >= 216.0f && bottom <= 240.0f && top >= 160.0f));
             // Research: for 3 seconds after a TATE band was removed, every distinct shape in the bottom part of the
             // frame (what still makes the bottom black?).
+            if (s_log)
             {
                 static int64_t s_lastRemoval = 0;
                 static std::vector<uint64_t> s_low;

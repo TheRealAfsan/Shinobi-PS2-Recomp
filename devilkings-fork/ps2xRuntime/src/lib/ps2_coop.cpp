@@ -3581,6 +3581,11 @@ void ps2xCoopTateBegin(uint8_t *rdram, uint32_t chara)
         if (hp > 0 && rdu(rdram, g_coopP2 + 0x46Cu) == 0u && rdu(rdram, g_coopP2 + 0x468u) == 0u)
             g_tateP2Mode = true;
     }
+    if (!g_tateSolo)
+    {
+        extern void ps2xAchEvent(const char *name); // LOCAL PATCH (achievements): both players strike the TATE
+        ps2xAchEvent("coop_double_tate");
+    }
     std::fprintf(stderr, "[coop] TATE: kills player 1 %u, player 2 %u -> %s\n", k1, k2,
                  !g_tateSolo ? "both strike" : g_tateP2Mode ? "player 2 alone, in player 2's half" : k1 ? "player 1 alone, in player 1's half" : "player 1 (player 2 cannot)");
 }

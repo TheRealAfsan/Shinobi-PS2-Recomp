@@ -2689,6 +2689,9 @@ void EeScheduler::processEvent(const EeEvent &event)
             ps2xWidescreenVsync(m_runtime);
             extern void ps2xHapticTraceVsync(uint64_t tick);
             ps2xHapticTraceVsync(m_vsyncTick);
+            // LOCAL PATCH (achievements): Recomp Achievements' memory rules, once a vsync (ps2_achievements.cpp)
+            extern void ps2xAchievementsVsync(PS2Runtime &runtime);
+            ps2xAchievementsVsync(m_runtime);
         }
         s_pollAtVblankStart = true; // (player 2's late FINISH) this poll is the vblank start's
         pollGsFinishIrq();

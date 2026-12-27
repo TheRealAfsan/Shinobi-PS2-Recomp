@@ -30,6 +30,7 @@
 
 #include "Kernel/Syscalls/Helpers/State.h"
 #include "runtime/gs/rrv_pcsx2_gs_bridge.h"
+void ps2xAchSaveStateLoaded(); // LOCAL PATCH (achievements): ps2_achievements.cpp
 
 bool ps2xLockstepActive();                    // net/ps2_lockstep.cpp (netplay)
 void ps2xNetToast(const std::string &text); // net/ps2_netplay_game.cpp
@@ -553,6 +554,7 @@ namespace ps2x::savestate
         {
             g_loadSlot.store(-1, std::memory_order_release);
             PS2SaveStateAccess::load(runtime, load);
+            ::ps2xAchSaveStateLoaded(); // LOCAL PATCH (achievements): Casual from now on
         }
     }
 }

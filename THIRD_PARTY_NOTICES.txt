@@ -55,3 +55,10 @@ libchdr v0.3.0 (launcher: reading the player's .chd disc images)
     miniz 3.1.1 - Rich Geldreich - public domain (Unlicense) - https://github.com/richgel999/miniz
     zstd 1.5.7 - Meta Platforms - BSD-style license (the option chosen here) - https://github.com/facebook/zstd
     dr_flac 0.13.3 - David Reid - public domain / MIT-0 - https://github.com/mackron/dr_libs
+
+Recomp Achievements (game: achievements in RecompLauncher; built in, not switched on yet)
+  Ripalda - Recomp Achievements License 1.0 (free for any game; this GPL game may also use it under the GPL)
+  https://github.com/elripalda/RecompAchievements - pinned source in third_party/rl_achievements (LICENSE).
+  Its third-party parts, under their own licences (in their folders):
+    rcheevos - RetroAchievements - MIT License - https://github.com/RetroAchievements/rcheevos
+    cJSON - Dave Gamble and contributors - MIT License - https://github.com/DaveGamble/cJSON

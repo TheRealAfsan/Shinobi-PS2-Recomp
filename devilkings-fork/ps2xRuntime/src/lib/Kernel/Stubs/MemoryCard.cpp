@@ -2,6 +2,7 @@
 #include "runtime/ps2_netstate.h"
 #include "Common.h"
 #include "MemoryCard.h"
+void ps2xAchSaveLoaded(); // LOCAL PATCH (achievements): ps2_achievements.cpp
 
 namespace ps2_stubs
 {
@@ -1115,6 +1116,10 @@ namespace ps2_stubs
             }
 
             setMcCommandResultLocked(kMcCmdRead, result);
+        }
+        if (result > 0)
+        {
+            ::ps2xAchSaveLoaded(); // LOCAL PATCH (achievements): the game read its save
         }
         setReturnS32(ctx, 0);
     }

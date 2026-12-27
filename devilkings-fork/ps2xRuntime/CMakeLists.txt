@@ -421,6 +421,8 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_sysstats.cpp
     src/lib/ps2_intro_video.cpp
     src/lib/ps2_fmv_replace.cpp
+    src/lib/ps2_fmv_ffmpeg.cpp # LOCAL PATCH (v0.8.2, #31): HD movies decoded with FFmpeg (when avformat is there)
+    src/lib/ps2_fmv_mf.cpp # LOCAL PATCH (v0.8.2, #31): HD movies through Media Foundation, fast colour conversion
     src/lib/ps2_ingame_menu.cpp
     src/lib/ps2_adx_check.cpp
     src/lib/ps2_scarf_colour.cpp
@@ -432,6 +434,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_hud_mod.cpp
     src/lib/gs/gs_bars.cpp
     src/lib/ps2_unlocks.cpp
+    src/lib/ps2_achievements.cpp # LOCAL PATCH: Recomp Achievements (RecompLauncher)
     src/lib/ps2_fair_boss.cpp
     src/lib/ps2_pacing.cpp
     src/lib/ps2_jukebox.cpp
@@ -610,6 +613,10 @@ endif()
 
 if(MSVC)
     target_compile_options(ps2EntryRunner PRIVATE /FS)
+    # LOCAL PATCH (v0.8.2, #31): FFmpeg's file reader for the HD movies, loaded on first use (ps2_fmv_ffmpeg.cpp checks it
+    # can be loaded, else Windows' own decoder plays them): a missing avformat-61.dll never stops the game starting.
+    target_link_options(ps2EntryRunner PRIVATE "/DELAYLOAD:avformat-61.dll")
+    target_link_libraries(ps2EntryRunner PRIVATE delayimp)
     # LOCAL PATCH: the translated VU1 programs are SSE intrinsics; VEX encoding (3-operand, no register copies) shortens them.
     # Results must stay bit-identical (check the PS2X_VU1_BENCH checksum). -DPS2X_VU1_AVX2=OFF for a baseline-x64 build.
     # Measured with the VU1 replay benchmark: bit-identical but about 5% slower (8.7 vs 8.2 ns/cycle), so OFF.
@@ -655,6 +662,11 @@ target_include_directories(ps2_runtime PUBLIC
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 target_link_libraries(ps2_runtime PUBLIC juice-static) # LOCAL PATCH (online co-op)
+# LOCAL PATCH (achievements): Recomp Achievements for RecompLauncher (rl_achievements.h, free for any game; rcheevos
+# and cJSON are MIT). Pinned source in third_party/rl_achievements. Started without RecompLauncher it does nothing.
+set(RL_ACH_RETROACHIEVEMENTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/rl_achievements/sdk" "${CMAKE_CURRENT_BINARY_DIR}/rl_achievements" EXCLUDE_FROM_ALL)
+target_link_libraries(ps2_runtime PRIVATE rl_achievements) # PRIVATE: only ps2_achievements.cpp includes it
 target_compile_definitions(ps2_runtime PUBLIC JUICE_STATIC)
 if(WIN32)
     # LOCAL PATCH: studio intro video (ps2_intro_video.cpp): Windows Media Foundation.

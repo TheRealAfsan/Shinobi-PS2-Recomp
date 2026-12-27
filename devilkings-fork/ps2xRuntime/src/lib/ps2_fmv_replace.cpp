@@ -1,5 +1,6 @@
 // LOCAL PATCH (HD movies, GitHub #31): see runtime/ps2_fmv_replace.h.
 #include "runtime/ps2_fmv_replace.h"
+#include "runtime/ps2_fmv_ffmpeg.h"
 #include "runtime/ps2_intro_video.h"
 #include "runtime/ps2_settings.h"
 
@@ -31,12 +32,48 @@ namespace ps2x::fmv
             int64_t firstPts = -1;
             // the replacement being opened / open (window thread side owns the use; the opener thread fills it)
             uint64_t openedFor = ~0ull;
-            std::shared_ptr<ps2x::intro::Video> video;
+            std::shared_ptr<Decoder> video;
         };
         Shared &shared()
         {
             static Shared s;
             return s;
+        }
+
+        // Media Foundation (Windows' own decoder), used when FFmpeg is missing or cannot play the file.
+        class MfDecoder final : public Decoder
+        {
+        public:
+            explicit MfDecoder(std::unique_ptr<ps2x::intro::Video> video) : m_video(std::move(video)) {}
+            uint32_t width() const override { return m_video->width(); }
+            uint32_t height() const override { return m_video->height(); }
+            bool pictureAt(double time, std::vector<uint8_t> &rgba, bool &finished) override
+            {
+                return m_video->pictureAt(time, rgba, finished);
+            }
+
+        private:
+            std::unique_ptr<ps2x::intro::Video> m_video;
+        };
+
+        // (v0.8.2, #31) FFmpeg when its file reader is there (H.264 / H.265 on any PC), else Windows' decoder with the
+        // fast colour conversion; late pictures are skipped in both. The old Media Foundation path is the last resort.
+        std::shared_ptr<Decoder> openDecoder(const std::string &file, const std::string &name)
+        {
+            std::string why;
+            if (ffmpegAvailable())
+            {
+                if (std::unique_ptr<Decoder> ff = openFfmpeg(file, why))
+                    return std::shared_ptr<Decoder>(ff.release());
+                std::fprintf(stderr, "[hd-movies] %s: FFmpeg could not play it (%s)\n", name.c_str(), why.c_str());
+            }
+            if (std::unique_ptr<Decoder> mf = openMediaFoundation(file, why))
+                return std::shared_ptr<Decoder>(mf.release());
+            std::fprintf(stderr, "[hd-movies] %s: %s\n", name.c_str(), why.c_str());
+            std::unique_ptr<ps2x::intro::Video> mf = ps2x::intro::Video::open(file, false);
+            if (!mf)
+                return nullptr;
+            return std::make_shared<MfDecoder>(std::move(mf));
         }
 
         std::string baseName(const char *path)
@@ -116,14 +153,14 @@ namespace ps2x::fmv
         const uint64_t generation = s.generation;
         s.openedFor = generation;
         std::thread([file, name, generation]() {
-            std::shared_ptr<ps2x::intro::Video> video(ps2x::intro::Video::open(file, false).release());
+            std::shared_ptr<Decoder> video = openDecoder(file, name);
             Shared &s = shared();
             std::lock_guard<std::mutex> lock(s.mutex);
             if (s.generation != generation)
                 return; // the movie is over already
             s.video = std::move(video);
             std::fprintf(stderr, "[hd-movies] %s: %s%s\n", name.c_str(), file.c_str(),
-                         s.video ? "" : " could not be opened (Windows needs a decoder for it: use H.264 or HEVC in .mp4)");
+                         s.video ? "" : " could not be played (use H.264 or H.265 video in .mp4)");
         }).detach();
     }
 
@@ -148,7 +185,7 @@ namespace ps2x::fmv
         Shared &s = shared();
         static std::vector<uint8_t> s_shown;  // window thread: the replacement picture on screen
         static uint64_t s_shownFor = ~0ull;   // ... and the movie it belongs to
-        std::shared_ptr<ps2x::intro::Video> video;
+        std::shared_ptr<Decoder> video;
         double seconds = 0.0;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
